@@ -4046,3 +4046,108 @@ fn test_anchor_stake_cross_token_drain_and_slash_guards_blocked() {
     assert_eq!(returned, 2_000);
     assert_eq!(fake_token.balance(&anchor), 5_000);
 }
+
+// --- Treasury rotation (propose-and-accept) ---
+
+#[test]
+fn test_propose_treasury_requires_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, admin, treasury, _, _, _, _, _) = setup_test_env(&env, 0);
+    client.init(&admin, &treasury, &200);
+
+    let outsider = Address::generate(&env);
+    let new_treasury = Address::generate(&env);
+
+    let res = client.try_propose_treasury(&outsider, &new_treasury);
+    assert_eq!(res, Err(Ok(EscrowError::Unauthorized)));
+    assert_eq!(client.get_treasury(), treasury);
+}
+
+#[test]
+fn test_propose_treasury_uninitialized_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, admin, _, _, _, _, _, _) = setup_test_env(&env, 0);
+    let new_treasury = Address::generate(&env);
+
+    let res = client.try_propose_treasury(&admin, &new_treasury);
+    assert_eq!(res, Err(Ok(EscrowError::NotInitialized)));
+}
+
+#[test]
+fn test_propose_treasury_does_not_update_treasury_until_accepted() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, admin, treasury, _, _, _, _, _) = setup_test_env(&env, 0);
+    client.init(&admin, &treasury, &200);
+
+    let new_treasury = Address::generate(&env);
+    assert!(client.try_propose_treasury(&admin, &new_treasury).is_ok());
+
+    // Proposal alone must not change the active treasury.
+    assert_eq!(client.get_treasury(), treasury);
+
+    assert!(client.try_accept_treasury(&new_treasury).is_ok());
+    assert_eq!(client.get_treasury(), new_treasury);
+}
+
+#[test]
+fn test_accept_treasury_mismatched_acceptor_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, admin, treasury, _, _, _, _, _) = setup_test_env(&env, 0);
+    client.init(&admin, &treasury, &200);
+
+    let new_treasury = Address::generate(&env);
+    let attacker = Address::generate(&env);
+    client.propose_treasury(&admin, &new_treasury);
+
+    // A different address cannot accept the pending proposal.
+    let res = client.try_accept_treasury(&attacker);
+    assert_eq!(res, Err(Ok(EscrowError::Unauthorized)));
+    assert_eq!(client.get_treasury(), treasury);
+}
+
+#[test]
+fn test_accept_treasury_without_proposal_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, admin, treasury, _, _, _, _, _) = setup_test_env(&env, 0);
+    client.init(&admin, &treasury, &200);
+
+    let random = Address::generate(&env);
+    let res = client.try_accept_treasury(&random);
+    assert_eq!(res, Err(Ok(EscrowError::Unauthorized)));
+    assert_eq!(client.get_treasury(), treasury);
+}
+
+#[test]
+fn test_accept_treasury_clears_pending_proposal() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, contract_id, admin, treasury, _, _, _, _, _) = setup_test_env(&env, 0);
+    client.init(&admin, &treasury, &200);
+
+    let new_treasury = Address::generate(&env);
+    client.propose_treasury(&admin, &new_treasury);
+    client.accept_treasury(&new_treasury);
+
+    env.as_contract(&contract_id, || {
+        assert!(!env
+            .storage()
+            .instance()
+            .has(&DataKey::PendingTreasury(new_treasury.clone())));
+    });
+
+    // Replaying acceptance after the proposal was consumed must fail.
+    let res = client.try_accept_treasury(&new_treasury);
+    assert_eq!(res, Err(Ok(EscrowError::Unauthorized)));
+    assert_eq!(client.get_treasury(), new_treasury);
+}

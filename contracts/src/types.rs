@@ -117,6 +117,8 @@ pub struct SettlementProposal {
 pub enum DataKey {
     Admin,
     Treasury,
+    /// Pending treasury rotation proposal keyed by the proposed address.
+    PendingTreasury(Address),
     FeeBps,
     EscrowCounter,
     Escrow(u64),
