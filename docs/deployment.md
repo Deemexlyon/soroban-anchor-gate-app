@@ -352,3 +352,45 @@ jobs:
           exit 1
 ```
 
+
+## Database backup and point-in-time recovery
+
+`deployment/scripts/backup.sh` and `deployment/scripts/restore.sh` cover the
+relay's PostgreSQL database. Every artifact is GPG-encrypted before it is written
+or uploaded, so the backup host only needs the **public** key. Connection
+settings come from the libpq variables (`PGHOST`, `PGUSER`, `PGDATABASE`,
+`PGPASSFILE`); see the header of each script for the full list.
+
+```bash
+export BACKUP_GPG_RECIPIENT=ops@example.com BACKUP_DIR=/var/backups/relay
+export BACKUP_S3_URI=s3://my-bucket/relay   # optional
+
+deployment/scripts/backup.sh logical        # pg_dump snapshot
+deployment/scripts/backup.sh base           # base backup for recovery to any time
+```
+
+Point-in-time recovery also needs WAL archiving on the server, in
+`postgresql.conf`, with the same variables visible to the `postgres` user:
+
+```conf
+wal_level = replica
+archive_mode = on
+archive_command = '/opt/relay/deployment/scripts/backup.sh wal "%p" "%f"'
+```
+
+Restores are dry runs until you pass `--confirm`:
+
+```bash
+# Snapshot into an empty database (refuses one that has tables).
+deployment/scripts/restore.sh logical --target-db relay_restore
+deployment/scripts/restore.sh logical --target-db relay_restore --confirm relay_restore
+
+# Recover to a moment in time into a new data directory. Nothing is started.
+deployment/scripts/restore.sh pitr --data-dir /var/lib/relay-pitr \
+  --target-time '2026-01-01 12:00:00+00' --confirm /var/lib/relay-pitr
+```
+
+`deployment/scripts/test_backup_restore.sh` runs the whole cycle against a
+temporary cluster and key. Retention and pruning are not handled by the scripts;
+use an S3 lifecycle rule. The relay's file store (`STORE_PATH`) is not part of
+the database and is not covered.
