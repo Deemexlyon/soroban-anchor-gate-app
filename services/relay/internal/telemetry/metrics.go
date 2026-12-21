@@ -21,6 +21,8 @@ type Metrics struct {
 	anchorRequests   *prometheus.CounterVec
 	ledgerProcessing *prometheus.HistogramVec
 	anchorPayout     *prometheus.HistogramVec
+	processedLedger  prometheus.Gauge
+	networkLedger    prometheus.Gauge
 }
 
 // NewMetrics builds a relay metrics registry and registers every collector on
@@ -56,7 +58,19 @@ func NewMetrics() *Metrics {
 		Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600, 1800, 3600},
 	}, []string{"anchor"})
 
+	processedLedger := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "relay_last_processed_ledger",
+		Help: "Ledger cursor up to which the relay has polled for events.",
+	})
+
+	networkLedger := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "relay_latest_network_ledger",
+		Help: "Latest ledger reported by the Soroban RPC node.",
+	})
+
 	registry.MustRegister(
+		processedLedger,
+		networkLedger,
 		escrowEvents,
 		rpcErrors,
 		anchorRequests,
@@ -73,6 +87,8 @@ func NewMetrics() *Metrics {
 		anchorRequests:   anchorRequests,
 		ledgerProcessing: ledgerProcessing,
 		anchorPayout:     anchorPayout,
+		processedLedger:  processedLedger,
+		networkLedger:    networkLedger,
 	}
 }
 
@@ -140,6 +156,22 @@ func (m *Metrics) ObserveAnchorPayout(anchor string, duration time.Duration) {
 		return
 	}
 	m.anchorPayout.WithLabelValues(labelOrUnknown(anchor)).Observe(duration.Seconds())
+}
+
+// SetProcessedLedger records the ledger cursor the relay has reached.
+func (m *Metrics) SetProcessedLedger(ledger uint32) {
+	if m == nil {
+		return
+	}
+	m.processedLedger.Set(float64(ledger))
+}
+
+// SetNetworkLedger records the latest ledger reported by the RPC node.
+func (m *Metrics) SetNetworkLedger(ledger uint32) {
+	if m == nil || ledger == 0 {
+		return
+	}
+	m.networkLedger.Set(float64(ledger))
 }
 
 func labelOrUnknown(value string) string {

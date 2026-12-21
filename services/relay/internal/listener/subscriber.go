@@ -168,6 +168,12 @@ func (s *EventSubscriber) SetMetrics(metrics *telemetry.Metrics) {
 	s.metrics = metrics
 }
 
+// setCursor persists the ledger cursor and publishes it as the sync height.
+func (s *EventSubscriber) setCursor(ledger uint32) {
+	_ = s.store.SetCursor(ledger)
+	s.metrics.SetProcessedLedger(s.store.GetCursor())
+}
+
 // processAndEmitEvent parses an EventItem and dispatches it through idempotency store checks to the channel.
 func (s *EventSubscriber) processAndEmitEvent(ctx context.Context, eventItem EventItem, eventChan chan<- EventPayload) error {
 	payload, err := DecodeDisbursedEvent(eventItem, s.contractID)
@@ -224,10 +230,10 @@ func (s *EventSubscriber) BackfillMissedLedgers(ctx context.Context, fromLedger,
 
 		if latest > cursor {
 			cursor = latest + 1
-			_ = s.store.SetCursor(latest)
+			s.setCursor(latest)
 		} else {
 			cursor++
-			_ = s.store.SetCursor(cursor)
+			s.setCursor(cursor)
 		}
 
 		if latest >= toLedger {
@@ -251,10 +257,11 @@ func (s *EventSubscriber) PollEvents(ctx context.Context, eventChan chan<- Event
 			s.logger.Warn("Failed to fetch initial latest ledger from RPC, will attempt with default cursor", "cursor", currentLedger, "error", err)
 		} else {
 			s.logger.Info("Initialized ledger cursor from live network tip", "latest_ledger", latest)
-			_ = s.store.SetCursor(latest)
+			s.setCursor(latest)
 		}
 	}
 
+	s.metrics.SetProcessedLedger(s.store.GetCursor())
 	s.reconnectSM.RecordSuccess()
 	s.logger.Info("Starting Soroban RPC event polling", "contract_id", s.contractID, "start_ledger", s.store.GetCursor())
 
@@ -286,7 +293,7 @@ func (s *EventSubscriber) PollEvents(ctx context.Context, eventChan chan<- Event
 
 					if newLedger > 0 {
 						s.logger.Info("Fast-forwarded ledger cursor to valid RPC window", "new_cursor", newLedger)
-						_ = s.store.SetCursor(newLedger)
+						s.setCursor(newLedger)
 					}
 					continue
 				}
@@ -349,7 +356,7 @@ func (s *EventSubscriber) PollEvents(ctx context.Context, eventChan chan<- Event
 			}
 
 			if latestLedger > currentLedger {
-				_ = s.store.SetCursor(latestLedger)
+				s.setCursor(latestLedger)
 			}
 		}
 	}
@@ -402,6 +409,7 @@ func (s *EventSubscriber) GetLatestLedger(ctx context.Context) (uint32, error) {
 		return 0, fmt.Errorf("received empty latest ledger sequence")
 	}
 
+	s.metrics.SetNetworkLedger(rpcResp.Result.Sequence)
 	return rpcResp.Result.Sequence, nil
 }
 
@@ -460,6 +468,7 @@ func (s *EventSubscriber) fetchEventsFromRPC(ctx context.Context, startLedger ui
 		return nil, 0, fmt.Errorf("RPC error code %d: %s", rpcResp.Error.Code, rpcResp.Error.Message)
 	}
 
+	s.metrics.SetNetworkLedger(rpcResp.Result.LatestLedger)
 	return rpcResp.Result.Events, rpcResp.Result.LatestLedger, nil
 }
 
