@@ -17,8 +17,8 @@
 #   BACKUP_S3_ENDPOINT    endpoint for S3-compatible storage
 #
 # Example crontab (nightly logical dump, weekly base backup):
-#   0 2 * * *  . /etc/relay-backup.env && /opt/relay/deployment/scripts/backup.sh logical
-#   0 3 * * 0  . /etc/relay-backup.env && /opt/relay/deployment/scripts/backup.sh base
+#   0 2 * * *  . /etc/relay-backup.env && /opt/relay/docs/devops/backup/backup.sh logical
+#   0 3 * * 0  . /etc/relay-backup.env && /opt/relay/docs/devops/backup/backup.sh base
 set -euo pipefail
 umask 077
 

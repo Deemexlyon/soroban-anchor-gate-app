@@ -72,7 +72,7 @@ All 38 `EscrowError` variants (`#1` through `#38`) defined in [`contracts/src/er
 
 ## 6. Deployed Bytecode Parity
 
-`scripts/verify_contract_parity.sh` checks that the contract live on a network is
+`docs/devops/parity/verify_contract_parity.sh` checks that the contract live on a network is
 byte-for-byte the release build of [`contracts/`](../contracts/). It fetches the
 deployed WASM with `stellar contract fetch` (the Soroban CLI works too), builds
 with `cargo build --locked --target wasm32-unknown-unknown --release` (the same
@@ -80,11 +80,11 @@ command the nightly testnet workflow deploys from), then compares the files and
 prints both SHA-256 hashes. It is read-only.
 
 ```bash
-scripts/verify_contract_parity.sh \
+docs/devops/parity/verify_contract_parity.sh \
   --contract-id CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT
 
 # Contract source checked out from another repository:
-scripts/verify_contract_parity.sh --contract-id C... --contracts-dir ../other-repo/contracts
+docs/devops/parity/verify_contract_parity.sh --contract-id C... --contracts-dir ../other-repo/contracts
 ```
 
 | Exit status | Meaning |
@@ -98,4 +98,4 @@ Rust compiler, `Cargo.lock` and build flags, so build the commit that was
 deployed with the toolchain that deployed it. If an already-built or optimised
 file was deployed, pass it with `--wasm`.
 
-Offline tests: `scripts/test_verify_contract_parity.sh`.
+Offline tests: `docs/devops/parity/test_verify_contract_parity.sh`.

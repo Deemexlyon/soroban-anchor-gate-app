@@ -3,7 +3,7 @@
 # local release build. Read-only: it never signs or submits a transaction.
 #
 # Usage:
-#   scripts/verify_contract_parity.sh [--contract-id C...] [--network testnet]
+#   docs/devops/parity/verify_contract_parity.sh [--contract-id C...] [--network testnet]
 #       [--contracts-dir DIR] [--wasm FILE] [--no-build]
 #
 #   --contract-id    default: $SOROBAN_CONTRACT_ID
@@ -21,7 +21,7 @@ die() {
   exit 2
 }
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$(dirname "$0")/../../.." && pwd)
 contract_id=${SOROBAN_CONTRACT_ID:-}
 network=testnet
 contracts_dir="$root/contracts"

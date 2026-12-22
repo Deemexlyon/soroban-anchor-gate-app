@@ -48,7 +48,7 @@ EOF
 pg_ctl -D "$work/primary" -l "$work/primary.log" -w start >/dev/null
 createdb relay
 sql() { psql -X -q -A -t -v ON_ERROR_STOP=1 -d "$1" -c "$2"; }
-for f in "$here"/../../services/relay/internal/store/migrations/*.up.sql; do
+for f in "$here"/../../../services/relay/internal/store/migrations/*.up.sql; do
   psql -X -q -v ON_ERROR_STOP=1 -d relay -f "$f"
 done
 sql relay "INSERT INTO processed_events VALUES ('before', 'completed', 1, NULL)"

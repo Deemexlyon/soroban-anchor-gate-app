@@ -9,8 +9,8 @@ die() {
 }
 
 [ -n "${SONAR_TOKEN:-}" ] || die "SONAR_TOKEN is not set"
-root=$(cd "$(dirname "$0")/.." && pwd)
-project=$(sed -n 's/^sonar\.projectKey=//p' "$root/sonar-project.properties")
+here=$(cd "$(dirname "$0")" && pwd)
+project=$(sed -n 's/^sonar\.projectKey=//p' "$here/sonar-project.properties")
 [ -n "$project" ] || die "sonar.projectKey not found"
 
 url="${SONAR_HOST_URL:-https://sonarcloud.io}/api/measures/component"

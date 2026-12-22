@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-const monitoringDir = "../../../../deployment/grafana/"
+const monitoringDir = "../../../../docs/devops/grafana/"
 
 // metricNames returns the metric names referenced by a PromQL expression.
 func metricNames(expr string) []string {

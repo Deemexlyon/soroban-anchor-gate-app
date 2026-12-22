@@ -4,11 +4,13 @@ A reusable workflow, `.github/workflows/sonar.yml`, called from the Monorepo CI
 workflow, runs SonarCloud or SonarQube analysis over the web app, SDK, relay and
 contracts. Workflow files are reserved for maintainers, so this change ships the
 scripts and docs only; the workflow files to add are listed at the end. The job fails if the server's quality gate fails, or if new code is not rated **A**
-for both security and maintainability (`scripts/sonar_gate.sh`).
+for both security and maintainability (`docs/devops/sonar/sonar_gate.sh`).
 
 Setup needed from a maintainer (the gate is not active until this is done):
 
-0. Add the workflow files given under "Workflow files to add" below.
+0. Copy `docs/devops/sonar/sonar-project.properties` to the repository root (the
+   scanner reads it from there; files outside the documented folders are not
+   accepted in contributor PRs) and add the workflow files given under "Workflow files to add" below.
 1. Create the project and check `sonar.projectKey` / `sonar.organization` in
    `sonar-project.properties`. Turn off automatic analysis in SonarCloud.
 2. Add the `SONAR_TOKEN` repository secret. For self-hosted SonarQube also set
@@ -23,7 +25,7 @@ Without the token the job passes with a warning. Pull requests from forks never
 receive secrets, so they are not analysed; a maintainer can push the branch to
 this repository to scan it.
 
-Offline tests for the rating check: `scripts/test_sonar_gate.sh`.
+Offline tests for the rating check: `docs/devops/sonar/test_sonar_gate.sh`.
 
 ## Workflow files to add
 
@@ -79,7 +81,7 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BRANCH_NAME: ${{ github.ref_name }}
-        run: scripts/sonar_gate.sh
+        run: docs/devops/sonar/sonar_gate.sh
 ```
 
 And append this job to `.github/workflows/ci.yml`:
