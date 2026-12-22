@@ -65,6 +65,9 @@ export const ESCROW_CONTRACT_ERRORS: Record<number, { name: string; explanation:
   45: { name: "StreamTerminated", explanation: "The payment stream has already been terminated." },
   46: { name: "InvalidExtension", explanation: "An unlock-time extension of zero seconds was requested." },
   47: { name: "StorageCorrupted", explanation: "An internal storage collection was read out of bounds, indicating corrupted state." },
+  48: { name: "ContractPaused", explanation: "New escrow creation is paused by the emergency circuit breaker. Wait for the pause to expire or ask an admin to unpause." },
+  49: { name: "BelowMinimumAmount", explanation: "The escrow amount is below the minimum allowed for this token." },
+  50: { name: "InvalidLockDurationBounds", explanation: "The requested lock duration is outside the allowed minimum or maximum bounds." },
 };
 
 /** Explanations for Soroban host error categories (`Error(<Type>, <Code>)`). */
