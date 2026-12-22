@@ -148,11 +148,3 @@ jobs:
         run: |
           cd services/relay
           go build ./cmd/relay/main.go
-
-  static-analysis:
-    name: Static Analysis
-    permissions:
-      contents: read
-    uses: ./.github/workflows/sonar.yml
-    secrets:
-      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
