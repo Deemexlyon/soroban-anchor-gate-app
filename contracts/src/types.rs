@@ -11,6 +11,16 @@ pub enum EscrowStatus {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractSummary {
+    pub total_escrows: u64,
+    pub funded_escrows: u64,
+    pub disbursed_escrows: u64,
+    pub refunded_escrows: u64,
+    pub disputed_escrows: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EscrowRecord {
     pub payer: Address,
     pub beneficiary: Address,
@@ -19,6 +29,7 @@ pub struct EscrowRecord {
     pub profile_hash: BytesN<32>,
     pub status: EscrowStatus,
     pub unlock_timestamp: u64,
+    pub last_ledger_sequence: u32,
 }
 
 #[contracttype]
@@ -58,6 +69,9 @@ pub struct EscrowStream {
     pub last_withdrawn: u64,
     pub end_time: u64,
     pub terminated: bool,
+    pub withdraw_delegate: Option<Address>,
+    pub paused_at: Option<u64>,
+    pub total_paused_secs: u64,
 }
 
 /// A single leg of a split payout: one off-chain bank-account commitment that
@@ -121,6 +135,7 @@ pub enum DataKey {
     PendingTreasury(Address),
     FeeBps,
     EscrowCounter,
+    EscrowStatusCount(EscrowStatus),
     Escrow(u64),
     TokenWhitelisted(Address),
     WhitelistActive,
@@ -154,6 +169,7 @@ pub enum DataKey {
     SecondaryBeneficiary(u64),
     // Partial dispute settlements with mutual consent (Issue 58)
     SettlementProposal(u64),
+    DisputeEvidence(u64),
     // Cryptographic KYC attestation (Issue 48)
     KycAttestation(Address),
     TrustedKycOracle(BytesN<32>),
@@ -162,6 +178,36 @@ pub enum DataKey {
     // Dynamic anchor collateralisation (Issue 66)
     AnchorStake(Address),
     AnchorStakeTime(Address),
+    // Merkle-proof beneficiary whitelist (Issue 54)
+    BeneficiaryMerkleRoot,
+    CorridorMerkleRoot(Address),
+    // Bounded payer and beneficiary escrow ID indexes (Issue 256)
+    EscrowPayerIndex(Address, u64),
+    EscrowBeneficiaryIndex(Address, u64),
+    EscrowPayerIndexCount(Address),
+    EscrowBeneficiaryIndexCount(Address),
+    // Emergency circuit-breaker pause (Issue 46)
+    EmergencyPauseState,
+    // Minimum escrow amount floor per token (Issue 266)
+    MinTokenAmount(Address),
+    // Escrow lock duration bounds
+    MinLockDuration,
+    MaxLockDuration,
+}
+
+/// Emergency circuit-breaker state (Issue 46).
+///
+/// `paused` is the stored flag; readers must also compare
+/// `expiration_timestamp` against the ledger timestamp, because the pause
+/// auto-expires (reverts to active) once that time passes even though the
+/// stored record is retained for audit. `initiator` is the admin who most
+/// recently paused the contract, or `None` if it has never been paused.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyPauseState {
+    pub paused: bool,
+    pub initiator: Option<Address>,
+    pub expiration_timestamp: u64,
 }
 
 /// Stored KYC attestation: profile hash + oracle pubkey + attestation timestamp.

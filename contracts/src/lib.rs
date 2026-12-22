@@ -8,13 +8,13 @@ mod test;
 
 use crate::errors::EscrowError;
 use crate::types::{
-    AnchorStake, DataKey, DisbursementCommitment, EscrowEntry, EscrowInitParams, EscrowRecord,
-    EscrowStatus, EscrowStream, EscrowTerms, KycAttestation, SettlementProposal, SwapRoute,
-    VolumeTracker, WhitelistProposal,
+    AnchorStake, ContractSummary, DataKey, DisbursementCommitment, EmergencyPauseState,
+    EscrowEntry, EscrowInitParams, EscrowRecord, EscrowStatus, EscrowStream, EscrowTerms,
+    KycAttestation, SettlementProposal, SwapRoute, VolumeTracker, WhitelistProposal,
 };
 use soroban_sdk::{
-    contract, contractclient, contractimpl, symbol_short, token, Address, Bytes, BytesN, Env,
-    Symbol, Vec,
+    contract, contractclient, contractimpl, panic_with_error, symbol_short, token, xdr::ToXdr,
+    Address, Bytes, BytesN, Env, IntoVal, Symbol, Val, Vec,
 };
 
 const BPS_DIVISOR: i128 = 10_000;
@@ -54,11 +54,40 @@ pub const ROLLING_WINDOW_SECONDS: u64 = 3600;
 /// Upper bound on the number of legs accepted by `release_split`. Each leg costs
 /// one token transfer plus one event, so the cap keeps the worst-case
 /// invocation far below the per-transaction CPU/memory/event limits.
-pub const MAX_DISBURSEMENT_COMMITMENTS: u32 = 10;
+pub const MAX_DISBURSEMENT_COMMITMENTS: u32 = 20;
 
 /// Hard ceiling on the page size served by `get_escrows_paginated`. Requests
 /// for larger pages are clamped, protecting the read path from gas exhaustion.
 pub const MAX_PAGE_SIZE: u32 = 50;
+
+/// Upper bound on Merkle proof depth accepted by `verify_merkle_proof`.
+/// A depth-32 binary Merkle tree accommodates up to 2^32 whitelisted
+/// beneficiaries while keeping SHA-256 verification bounded within Soroban
+/// CPU resource budgets.
+pub const MAX_MERKLE_PROOF_DEPTH: u32 = 32;
+
+/// Upper bound on the number of escrows processed in a single `batch_create_escrows`
+/// or `batch_release` / `batch_release_to_anchor` invocation, keeping ledger
+/// footprint and CPU/memory costs well within Soroban transaction limits.
+pub const MAX_BATCH_SIZE: u32 = 20;
+
+pub const MAX_DISPUTE_EVIDENCE_HASHES: u32 = 10;
+
+/// Maximum emergency-pause duration in seconds (72 hours, Issue 46). The cap
+/// guarantees the circuit breaker auto-expires and can never lock the
+/// platform indefinitely; admins may re-pause if remediation takes longer.
+pub const MAX_PAUSE_DURATION_SECONDS: u64 = 72 * 3600;
+
+/// Canonical namespace topic for standardized indexed escrow lifecycle events (Issue 56).
+pub const EVENT_NAMESPACE_ESCROW: &str = "Escrow";
+/// Standardized action topic for escrow creation events.
+pub const EVENT_ACTION_CREATED: &str = "created";
+/// Standardized action topic for escrow release/disbursement events.
+pub const EVENT_ACTION_RELEASED: &str = "released";
+/// Standardized action topic for escrow refund/cancellation events.
+pub const EVENT_ACTION_REFUNDED: &str = "refunded";
+/// Standardized action topic for escrow dispute and resolution events.
+pub const EVENT_ACTION_DISPUTED: &str = "disputed";
 
 #[contractclient(name = "RateOracleClient")]
 pub trait RateOracle {
@@ -69,6 +98,56 @@ pub trait RateOracle {
 pub struct EscrowGate;
 
 impl EscrowGate {
+    /// Appends an escrow ID to a bounded payer or beneficiary index page.
+    fn append_escrow_index(
+        env: &Env,
+        address: &Address,
+        escrow_id: u64,
+        is_payer: bool,
+    ) -> Result<(), EscrowError> {
+        let count_key = if is_payer {
+            DataKey::EscrowPayerIndexCount(address.clone())
+        } else {
+            DataKey::EscrowBeneficiaryIndexCount(address.clone())
+        };
+
+        let count: u64 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let next_count = count
+            .checked_add(1)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+
+        let page_number = count / u64::from(MAX_PAGE_SIZE);
+        let page_key = if is_payer {
+            DataKey::EscrowPayerIndex(address.clone(), page_number)
+        } else {
+            DataKey::EscrowBeneficiaryIndex(address.clone(), page_number)
+        };
+
+        let mut ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&page_key)
+            .unwrap_or(Vec::new(env));
+
+        ids.push_back(escrow_id);
+
+        env.storage().persistent().set(&page_key, &ids);
+        env.storage().persistent().set(&count_key, &next_count);
+
+        env.storage().persistent().extend_ttl(
+            &page_key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.storage().persistent().extend_ttl(
+            &count_key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+
+        Ok(())
+    }
+
     fn check_is_admin(env: &Env, account: &Address) -> bool {
         if let Some(primary_admin) = env
             .storage()
@@ -84,6 +163,75 @@ impl EscrowGate {
             .instance()
             .get::<DataKey, bool>(&DataKey::AdminRegistry(account.clone()))
             .unwrap_or(false)
+    }
+
+    /// Stored emergency-pause record, normalized for auto-expiry (Issue 46):
+    /// once the expiration timestamp has passed the contract is active again
+    /// (`paused == false`) even though the record is retained for audit.
+    fn emergency_pause_state(env: &Env) -> EmergencyPauseState {
+        let mut state: EmergencyPauseState = env
+            .storage()
+            .instance()
+            .get(&DataKey::EmergencyPauseState)
+            .unwrap_or(EmergencyPauseState {
+                paused: false,
+                initiator: None,
+                expiration_timestamp: 0,
+            });
+        if state.paused && env.ledger().timestamp() >= state.expiration_timestamp {
+            state.paused = false;
+        }
+        state
+    }
+
+    /// Circuit-breaker guard for new escrow creation (Issue 46). Refunds,
+    /// releases, and other exits deliberately do not call this so emergency
+    /// refunds remain operational while paused.
+    /// Validates a requested escrow lock duration against the configured
+    /// bounds. A bound of `0` disables that side of the check.
+    fn validate_lock_duration(env: &Env, lock_duration: u64) -> Result<(), EscrowError> {
+        let min_secs: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MinLockDuration)
+            .unwrap_or(0);
+        let max_secs: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MaxLockDuration)
+            .unwrap_or(0);
+        if min_secs > 0 && lock_duration < min_secs {
+            return Err(EscrowError::InvalidLockDurationBounds);
+        }
+        if max_secs > 0 && lock_duration > max_secs {
+            return Err(EscrowError::InvalidLockDurationBounds);
+        }
+        Ok(())
+    }
+
+    fn ensure_not_paused(env: &Env) -> Result<(), EscrowError> {
+        if Self::emergency_pause_state(env).paused {
+            return Err(EscrowError::ContractPaused);
+        }
+        Ok(())
+    }
+
+    /// Minimum-amount floor guard (Issue 266). A stored floor of 0 (or no
+    /// floor configured) disables the check, preserving prior behaviour.
+    fn ensure_min_token_amount(
+        env: &Env,
+        token: &Address,
+        amount: i128,
+    ) -> Result<(), EscrowError> {
+        let min_amount: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MinTokenAmount(token.clone()))
+            .unwrap_or(0);
+        if amount < min_amount {
+            return Err(EscrowError::BelowMinimumAmount);
+        }
+        Ok(())
     }
 
     fn is_rate_within_limit(
@@ -110,7 +258,7 @@ impl EscrowGate {
             .ok_or(EscrowError::NotInitialized)?;
         let execution_rate = RateOracleClient::new(env, &oracle).get_rate(&record.token);
         if execution_rate <= 0 {
-            return Err(EscrowError::ZeroAmount);
+            return Err(EscrowError::InvalidOracleRate);
         }
         let difference = if execution_rate >= committed_rate {
             execution_rate
@@ -129,54 +277,149 @@ impl EscrowGate {
             .ok_or(EscrowError::ArithmeticOverflow)?;
         Ok(deviation <= allowed)
     }
-}
 
-#[contractimpl]
-impl EscrowGate {
-    pub fn init(
-        env: Env,
-        admin: Address,
-        treasury: Address,
-        fee_bps: u32,
+    /// Commutatively hashes two 32-byte Merkle nodes using SHA-256 by ordering
+    /// the pair lexicographically (`min(left, right) || max(left, right)`).
+    fn hash_merkle_pair(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
+        let left_arr = left.to_array();
+        let right_arr = right.to_array();
+        let mut combined = [0u8; 64];
+        if left_arr <= right_arr {
+            combined[..32].copy_from_slice(&left_arr);
+            combined[32..].copy_from_slice(&right_arr);
+        } else {
+            combined[..32].copy_from_slice(&right_arr);
+            combined[32..].copy_from_slice(&left_arr);
+        }
+        env.crypto()
+            .sha256(&Bytes::from_array(env, &combined))
+            .into()
+    }
+
+    /// Resolves the active beneficiary whitelist Merkle root for `token`.
+    /// A corridor-specific root (`CorridorMerkleRoot(token)`) takes precedence
+    /// over the contract-wide default (`BeneficiaryMerkleRoot`).
+    fn get_active_merkle_root(env: &Env, token: &Address) -> Option<BytesN<32>> {
+        if let Some(corridor_root) = env
+            .storage()
+            .instance()
+            .get::<DataKey, BytesN<32>>(&DataKey::CorridorMerkleRoot(token.clone()))
+        {
+            return Some(corridor_root);
+        }
+        env.storage()
+            .instance()
+            .get::<DataKey, BytesN<32>>(&DataKey::BeneficiaryMerkleRoot)
+    }
+
+    /// Enforces Merkle-proof beneficiary membership whenever the target corridor
+    /// has an active Merkle root configured.
+    fn validate_corridor_beneficiary(
+        env: &Env,
+        token: &Address,
+        beneficiary: &Address,
+        merkle_proof: Option<&Vec<BytesN<32>>>,
     ) -> Result<(), EscrowError> {
-        if env.storage().instance().has(&DataKey::Admin) {
-            return Err(EscrowError::AlreadyInitialized);
+        if let Some(root) = Self::get_active_merkle_root(env, token) {
+            let proof = merkle_proof.ok_or(EscrowError::Unauthorized)?;
+            let leaf = Self::compute_beneficiary_leaf(env.clone(), beneficiary.clone());
+            if !Self::verify_merkle_proof(env.clone(), leaf, proof.clone(), root) {
+                return Err(EscrowError::Unauthorized);
+            }
         }
-        if fee_bps > 1000 {
-            return Err(EscrowError::InvalidBps);
-        }
-
-        admin.require_auth();
-
-        env.storage().instance().set(&DataKey::Admin, &admin);
-        env.storage()
-            .instance()
-            .set(&DataKey::AdminRegistry(admin.clone()), &true);
-        env.storage().instance().set(&DataKey::AdminCount, &1u32);
-        env.storage().instance().set(&DataKey::Treasury, &treasury);
-        env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
-        env.storage().instance().set(&DataKey::EscrowCounter, &0u64);
-        env.storage().instance().set(&DataKey::StreamCounter, &0u64);
-        env.storage()
-            .instance()
-            .set(&DataKey::ContractVersion, &1u32);
-        env.storage()
-            .instance()
-            .set(&DataKey::AllowClawbackTokens, &true);
-        env.storage()
-            .instance()
-            .set(&DataKey::KeeperBountyBps, &0u32);
-        env.storage()
-            .instance()
-            .set(&DataKey::ProposalCounter, &0u64);
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
-
         Ok(())
     }
 
-    pub fn create_escrow(
+    fn is_zero_address(env: &Env, address: &Address) -> bool {
+        let zero_account = Address::from_str(
+            env,
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        );
+        let zero_contract = Address::from_str(
+            env,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+        );
+        address == &zero_account || address == &zero_contract
+    }
+
+    /// Persists an `EscrowRecord` after stamping `last_ledger_sequence` with the
+    /// current Soroban ledger sequence number (Issue 68).
+    fn increment_escrow_status_count(
+        env: &Env,
+        status: EscrowStatus,
+        amount: u64,
+    ) -> Result<(), EscrowError> {
+        let key = DataKey::EscrowStatusCount(status);
+        let current: u64 = env.storage().instance().get(&key).unwrap_or(0);
+        let updated = current
+            .checked_add(amount)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        env.storage().instance().set(&key, &updated);
+        Ok(())
+    }
+
+    fn transition_escrow_status(
+        env: &Env,
+        record: &mut EscrowRecord,
+        next_status: EscrowStatus,
+    ) -> Result<(), EscrowError> {
+        if record.status == next_status {
+            return Ok(());
+        }
+
+        let previous_key = DataKey::EscrowStatusCount(record.status.clone());
+        let previous_count: u64 = env.storage().instance().get(&previous_key).unwrap_or(0);
+        // A zero count can occur when upgrading a deployment created before
+        // status counters existed. Preserve transition availability in that case.
+        if previous_count > 0 {
+            env.storage()
+                .instance()
+                .set(&previous_key, &(previous_count - 1));
+        }
+
+        Self::increment_escrow_status_count(env, next_status.clone(), 1)?;
+        record.status = next_status;
+        Ok(())
+    }
+
+    fn save_escrow_record(env: &Env, escrow_id: u64, record: &mut EscrowRecord) {
+        record.last_ledger_sequence = env.ledger().sequence();
+        env.storage()
+            .persistent()
+            .set(&DataKey::Escrow(escrow_id), record);
+    }
+
+    /// Emits a standardized Soroban SDK v22 indexed contract event for escrow
+    /// lifecycle transitions to support uniform downstream ingestion.
+    ///
+    /// Topic array: `[Symbol("Escrow"), Symbol(action), escrow_id: u64, token: Address, amount: i128]`
+    /// Data payload: `(payer: Address, counterparty: Address, profile_hash: BytesN<32>)`
+    #[allow(clippy::too_many_arguments)]
+    fn emit_escrow_event(
+        env: &Env,
+        action: &str,
+        escrow_id: u64,
+        token: &Address,
+        amount: i128,
+        payer: &Address,
+        counterparty: &Address,
+        profile_hash: &BytesN<32>,
+    ) {
+        let mut topics: Vec<Val> = Vec::new(env);
+        topics.push_back(Symbol::new(env, EVENT_NAMESPACE_ESCROW).into_val(env));
+        topics.push_back(Symbol::new(env, action).into_val(env));
+        topics.push_back(escrow_id.into_val(env));
+        topics.push_back(token.clone().into_val(env));
+        topics.push_back(amount.into_val(env));
+
+        env.events().publish(
+            topics,
+            (payer.clone(), counterparty.clone(), profile_hash.clone()),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_escrow_internal(
         env: Env,
         payer: Address,
         beneficiary: Address,
@@ -184,6 +427,7 @@ impl EscrowGate {
         amount: i128,
         profile_hash: BytesN<32>,
         lock_duration: u64,
+        merkle_proof: Option<Vec<BytesN<32>>>,
     ) -> Result<u64, EscrowError> {
         let _guard = ReentrancyGuard::enter(&env)?;
         if !env.storage().instance().has(&DataKey::Admin) {
@@ -192,9 +436,18 @@ impl EscrowGate {
 
         payer.require_auth();
 
+        Self::validate_lock_duration(&env, lock_duration)?;
+
         if amount <= 0 {
             return Err(EscrowError::ZeroAmount);
         }
+
+        // Emergency circuit breaker (Issue 46) and per-token minimum
+        // escrow floor (Issue 266). This internal path backs
+        // `create_escrow`, `create_escrow_with_proof`, and
+        // `create_escrow_with_params`.
+        Self::ensure_not_paused(&env)?;
+        Self::ensure_min_token_amount(&env, &token, amount)?;
 
         if !Self::is_token_whitelisted(env.clone(), token.clone()) {
             return Err(EscrowError::TokenNotWhitelisted);
@@ -205,6 +458,9 @@ impl EscrowGate {
         {
             return Err(EscrowError::ClawbackNotAllowed);
         }
+
+        // --- Merkle-Proof Beneficiary Whitelist Check (Issue 54) ---
+        Self::validate_corridor_beneficiary(&env, &token, &beneficiary, merkle_proof.as_ref())?;
 
         // --- Rate-Limiting Volume Governor Check (Issue 57) ---
         let current_time = env.ledger().timestamp();
@@ -264,20 +520,27 @@ impl EscrowGate {
             .checked_add(lock_duration)
             .ok_or(EscrowError::ArithmeticOverflow)?;
 
-        let record = EscrowRecord {
+        let mut record = EscrowRecord {
             payer: payer.clone(),
-            beneficiary,
-            token,
+            beneficiary: beneficiary.clone(),
+            token: token.clone(),
             amount,
             profile_hash: profile_hash.clone(),
             status: EscrowStatus::Funded,
             unlock_timestamp,
+            last_ledger_sequence: env.ledger().sequence(),
         };
 
         let key = DataKey::Escrow(counter);
-        env.storage().persistent().set(&key, &record);
+        Self::increment_escrow_status_count(&env, EscrowStatus::Funded, 1)?;
+        Self::save_escrow_record(&env, counter, &mut record);
+
+        Self::append_escrow_index(&env, &payer, counter, true)?;
+        Self::append_escrow_index(&env, &beneficiary, counter, false)?;
+
+        let terms_key = DataKey::EscrowTerms(counter);
         env.storage().persistent().set(
-            &DataKey::EscrowTerms(counter),
+            &terms_key,
             &EscrowTerms {
                 created_at: current_time,
                 cancellation_penalty_bps: 0,
@@ -292,6 +555,11 @@ impl EscrowGate {
             PERSISTENT_EXTEND_TTL_THRESHOLD,
             PERSISTENT_EXTEND_TTL_AMOUNT,
         );
+        env.storage().persistent().extend_ttl(
+            &terms_key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
 
         env.storage()
             .instance()
@@ -302,10 +570,456 @@ impl EscrowGate {
 
         env.events().publish(
             (symbol_short!("created"), counter),
-            (payer, amount, profile_hash),
+            (payer.clone(), amount, profile_hash.clone()),
+        );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_CREATED,
+            counter,
+            &token,
+            amount,
+            &payer,
+            &beneficiary,
+            &profile_hash,
         );
 
         Ok(counter)
+    }
+
+    fn accumulate_transfer(
+        transfers: &mut Vec<(Address, Address, i128)>,
+        first: &Address,
+        second: &Address,
+        delta: i128,
+    ) -> Result<(), EscrowError> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let len = transfers.len();
+        for idx in 0..len {
+            let (k1, k2, existing) = transfers.get(idx).ok_or(EscrowError::StorageCorrupted)?;
+            if k1 == *first && k2 == *second {
+                let updated = existing
+                    .checked_add(delta)
+                    .ok_or(EscrowError::ArithmeticOverflow)?;
+                transfers.set(idx, (k1, k2, updated));
+                return Ok(());
+            }
+        }
+        transfers.push_back((first.clone(), second.clone(), delta));
+        Ok(())
+    }
+
+    fn consume_token_balance(
+        env: &Env,
+        balances: &mut Vec<(Address, i128)>,
+        token: &Address,
+        requested: i128,
+    ) -> (i128, i128) {
+        let len = balances.len();
+        for idx in 0..len {
+            let (tok, remaining) = balances
+                .get(idx)
+                .unwrap_or_else(|| panic_with_error!(env, EscrowError::StorageCorrupted));
+            if tok == *token {
+                return if remaining < requested {
+                    let deficit = requested - remaining;
+                    balances.set(idx, (tok, 0));
+                    (remaining, deficit)
+                } else {
+                    balances.set(idx, (tok, remaining - requested));
+                    (requested, 0)
+                };
+            }
+        }
+        let current = token::Client::new(env, token).balance(&env.current_contract_address());
+        if current < requested {
+            let deficit = requested - current;
+            balances.push_back((token.clone(), 0));
+            (current, deficit)
+        } else {
+            balances.push_back((token.clone(), current - requested));
+            (requested, 0)
+        }
+    }
+
+    /// Computes the protocol fee and referral share for a release amount.
+    ///
+    /// Both divisions truncate toward zero, matching the original inline
+    /// calculations: `fee = amount * fee_bps / 10_000`, and the referrer
+    /// receives 20% of that fee when one is configured. Returns
+    /// `(fee_amount, referral_fee)`.
+    #[inline]
+    fn compute_fee_and_referrer(
+        amount: i128,
+        fee_bps: u32,
+        has_referrer: bool,
+    ) -> Result<(i128, i128), EscrowError> {
+        Self::compute_fee_and_referrer_core(amount, fee_bps, has_referrer)
+    }
+
+    /// Out-of-line body shared by every release entrypoint so the fee math is
+    /// emitted once in the WASM binary instead of duplicated at each call site.
+    #[inline(never)]
+    fn compute_fee_and_referrer_core(
+        amount: i128,
+        fee_bps: u32,
+        has_referrer: bool,
+    ) -> Result<(i128, i128), EscrowError> {
+        let fee_amount = amount
+            .checked_mul(fee_bps as i128)
+            .ok_or(EscrowError::ArithmeticOverflow)?
+            / BPS_DIVISOR;
+        let referral_fee = if has_referrer {
+            fee_amount
+                .checked_mul(20)
+                .ok_or(EscrowError::ArithmeticOverflow)?
+                / 100
+        } else {
+            0
+        };
+        Ok((fee_amount, referral_fee))
+    }
+
+    fn batch_release_internal(
+        env: Env,
+        caller: Address,
+        anchor_override: Option<Address>,
+        escrow_ids: Vec<u64>,
+    ) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+
+        caller.require_auth();
+
+        let count = escrow_ids.len();
+        if count == 0 {
+            return Err(EscrowError::EmptyDisbursement);
+        }
+        if count > MAX_BATCH_SIZE {
+            return Err(EscrowError::TooManyDisbursements);
+        }
+
+        let caller_is_admin = Self::check_is_admin(&env, &caller);
+
+        // Pre-validation pass: reject duplicates, missing escrows, unauthorized
+        // callers, or non-funded states before mutating state or moving funds.
+        let mut records: Vec<(u64, EscrowRecord)> = Vec::new(&env);
+        for i in 0..count {
+            let escrow_id = escrow_ids.get(i).ok_or(EscrowError::StorageCorrupted)?;
+            for j in 0..i {
+                if escrow_ids.get(j).ok_or(EscrowError::StorageCorrupted)? == escrow_id {
+                    return Err(EscrowError::DuplicateEscrowId);
+                }
+            }
+
+            let record: EscrowRecord = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Escrow(escrow_id))
+                .ok_or(EscrowError::EscrowNotFound)?;
+
+            if caller != record.payer && !caller_is_admin {
+                return Err(EscrowError::Unauthorized);
+            }
+
+            if record.status != EscrowStatus::Funded {
+                return Err(EscrowError::InvalidStatus);
+            }
+
+            records.push_back((escrow_id, record));
+        }
+
+        let fee_bps: u32 = env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0);
+        let treasury: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Treasury)
+            .ok_or(EscrowError::NotInitialized)?;
+
+        let mut remaining_balances: Vec<(Address, i128)> = Vec::new(&env);
+        let mut transfers: Vec<(Address, Address, i128)> = Vec::new(&env);
+        let mut released_count: u32 = 0;
+
+        let clawback_topic = Symbol::new(&env, "ClawbackHandled");
+        let rate_dispute_topic = Symbol::new(&env, "rate_dispute");
+        let disbursed_topic = Symbol::new(&env, "disbursed");
+
+        // Effects pass: compute fees/payouts and finalize escrow records before
+        // executing any external token transfers.
+        for item in records.iter() {
+            let (escrow_id, mut record) = item;
+            let key = DataKey::Escrow(escrow_id);
+
+            if !Self::is_rate_within_limit(&env, escrow_id, &record)? {
+                Self::transition_escrow_status(&env, &mut record, EscrowStatus::Disputed)?;
+                Self::save_escrow_record(&env, escrow_id, &mut record);
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::RateDispute(escrow_id), &true);
+                env.events().publish(
+                    (rate_dispute_topic.clone(), escrow_id),
+                    record.profile_hash.clone(),
+                );
+                Self::emit_escrow_event(
+                    &env,
+                    EVENT_ACTION_DISPUTED,
+                    escrow_id,
+                    &record.token,
+                    record.amount,
+                    &record.payer,
+                    &record.beneficiary,
+                    &record.profile_hash,
+                );
+                continue;
+            }
+
+            let (distributable_amount, deficit) = Self::consume_token_balance(
+                &env,
+                &mut remaining_balances,
+                &record.token,
+                record.amount,
+            );
+            if deficit > 0 {
+                env.events().publish(
+                    (clawback_topic.clone(), record.token.clone()),
+                    (escrow_id, deficit),
+                );
+            }
+
+            let terms: Option<EscrowTerms> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::EscrowTerms(escrow_id));
+            let referrer = terms.and_then(|t| t.referrer);
+            let (fee_amount, referral_fee) =
+                Self::compute_fee_and_referrer(distributable_amount, fee_bps, referrer.is_some())?;
+            let treasury_fee = fee_amount
+                .checked_sub(referral_fee)
+                .ok_or(EscrowError::ArithmeticOverflow)?;
+            let payout_amount = distributable_amount
+                .checked_sub(fee_amount)
+                .ok_or(EscrowError::ArithmeticOverflow)?;
+
+            if treasury_fee > 0 {
+                Self::accumulate_transfer(&mut transfers, &record.token, &treasury, treasury_fee)?;
+            }
+            if referral_fee > 0 {
+                if let Some(ref_addr) = referrer {
+                    Self::accumulate_transfer(
+                        &mut transfers,
+                        &record.token,
+                        &ref_addr,
+                        referral_fee,
+                    )?;
+                }
+            }
+            let recipient = anchor_override
+                .clone()
+                .unwrap_or_else(|| record.beneficiary.clone());
+            if payout_amount > 0 {
+                Self::accumulate_transfer(
+                    &mut transfers,
+                    &record.token,
+                    &recipient,
+                    payout_amount,
+                )?;
+            }
+
+            Self::transition_escrow_status(&env, &mut record, EscrowStatus::Disbursed)?;
+            Self::save_escrow_record(&env, escrow_id, &mut record);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_EXTEND_TTL_THRESHOLD,
+                PERSISTENT_EXTEND_TTL_AMOUNT,
+            );
+
+            env.events().publish(
+                (disbursed_topic.clone(), escrow_id),
+                (record.profile_hash.clone(), payout_amount),
+            );
+            Self::emit_escrow_event(
+                &env,
+                EVENT_ACTION_RELEASED,
+                escrow_id,
+                &record.token,
+                payout_amount,
+                &record.payer,
+                &recipient,
+                &record.profile_hash,
+            );
+            released_count += 1;
+        }
+
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        // Interactions pass: execute aggregated transfers per (token, recipient).
+        let contract_address = env.current_contract_address();
+        for transfer in transfers.iter() {
+            let (token_addr, recipient, amount) = transfer;
+            if amount > 0 {
+                token::Client::new(&env, &token_addr).transfer(
+                    &contract_address,
+                    &recipient,
+                    &amount,
+                );
+            }
+        }
+
+        env.events().publish(
+            (Symbol::new(&env, "batch_released"), released_count),
+            caller,
+        );
+
+        Ok(())
+    }
+}
+
+#[contractimpl]
+impl EscrowGate {
+    pub fn init(
+        env: Env,
+        admin: Address,
+        treasury: Address,
+        fee_bps: u32,
+    ) -> Result<(), EscrowError> {
+        if env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::AlreadyInitialized);
+        }
+        if fee_bps > 1000 {
+            return Err(EscrowError::InvalidBps);
+        }
+
+        admin.require_auth();
+
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::AdminRegistry(admin.clone()), &true);
+        env.storage().instance().set(&DataKey::AdminCount, &1u32);
+        env.storage().instance().set(&DataKey::Treasury, &treasury);
+        env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
+        env.storage().instance().set(&DataKey::EscrowCounter, &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::EscrowStatusCount(EscrowStatus::Funded), &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::EscrowStatusCount(EscrowStatus::Disbursed), &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::EscrowStatusCount(EscrowStatus::Refunded), &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::EscrowStatusCount(EscrowStatus::Disputed), &0u64);
+        env.storage().instance().set(&DataKey::StreamCounter, &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::ContractVersion, &1u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::AllowClawbackTokens, &true);
+        env.storage()
+            .instance()
+            .set(&DataKey::KeeperBountyBps, &0u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::ProposalCounter, &0u64);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        Ok(())
+    }
+
+    /// Sets admin-configurable minimum and maximum escrow lock duration bounds.
+    /// A bound of `0` disables that side of the validation.
+    pub fn set_lock_duration_bounds(
+        env: Env,
+        caller: Address,
+        min_secs: u64,
+        max_secs: u64,
+    ) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        if min_secs > 0 && max_secs > 0 && min_secs > max_secs {
+            return Err(EscrowError::InvalidLockDurationBounds);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::MinLockDuration, &min_secs);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxLockDuration, &max_secs);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "lock_bounds_set"), caller),
+            (min_secs, max_secs),
+        );
+
+        Ok(())
+    }
+
+    pub fn create_escrow(
+        env: Env,
+        payer: Address,
+        beneficiary: Address,
+        token: Address,
+        amount: i128,
+        profile_hash: BytesN<32>,
+        lock_duration: u64,
+    ) -> Result<u64, EscrowError> {
+        Self::create_escrow_internal(
+            env,
+            payer,
+            beneficiary,
+            token,
+            amount,
+            profile_hash,
+            lock_duration,
+            None,
+        )
+    }
+
+    /// Creates an escrow while supplying a SHA-256 Merkle inclusion proof for
+    /// `beneficiary` against the corridor's restricted whitelist root.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_escrow_with_proof(
+        env: Env,
+        payer: Address,
+        beneficiary: Address,
+        token: Address,
+        amount: i128,
+        profile_hash: BytesN<32>,
+        lock_duration: u64,
+        merkle_proof: Vec<BytesN<32>>,
+    ) -> Result<u64, EscrowError> {
+        Self::create_escrow_internal(
+            env,
+            payer,
+            beneficiary,
+            token,
+            amount,
+            profile_hash,
+            lock_duration,
+            Some(merkle_proof),
+        )
     }
 
     pub fn configure_rate_oracle(
@@ -338,6 +1052,23 @@ impl EscrowGate {
         Ok(())
     }
 
+    /// Rejects a secondary beneficiary that would create a circular fallback
+    /// payout: the contract itself, the payer, or the primary beneficiary.
+    fn validate_secondary_beneficiary(
+        env: &Env,
+        payer: &Address,
+        primary_beneficiary: &Address,
+        secondary_beneficiary: &Address,
+    ) -> Result<(), EscrowError> {
+        if *secondary_beneficiary == env.current_contract_address()
+            || *secondary_beneficiary == *payer
+            || *secondary_beneficiary == *primary_beneficiary
+        {
+            return Err(EscrowError::InvalidDisbursementAmount);
+        }
+        Ok(())
+    }
+
     pub fn create_escrow_with_params(
         env: Env,
         params: EscrowInitParams,
@@ -346,7 +1077,15 @@ impl EscrowGate {
             return Err(EscrowError::InvalidBps);
         }
         if params.committed_rate.is_some_and(|rate| rate <= 0) {
-            return Err(EscrowError::ZeroAmount);
+            return Err(EscrowError::InvalidCommittedRate);
+        }
+        if let Some(secondary) = params.secondary_beneficiary.as_ref() {
+            Self::validate_secondary_beneficiary(
+                &env,
+                &params.payer,
+                &params.beneficiary,
+                secondary,
+            )?;
         }
 
         let escrow_id = Self::create_escrow(
@@ -397,6 +1136,64 @@ impl EscrowGate {
         }
 
         Ok(escrow_id)
+    }
+
+    pub fn update_beneficiary(
+        env: Env,
+        escrow_id: u64,
+        caller: Address,
+        new_beneficiary: Address,
+    ) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+
+        let key = DataKey::Escrow(escrow_id);
+        let mut record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::EscrowNotFound)?;
+
+        if caller != record.payer {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        if record.status != EscrowStatus::Funded {
+            return Err(EscrowError::InvalidStatus);
+        }
+
+        if Self::is_zero_address(&env, &new_beneficiary) {
+            return Err(EscrowError::ZeroAddress);
+        }
+
+        if new_beneficiary == record.beneficiary {
+            return Err(EscrowError::BeneficiaryUnchanged);
+        }
+
+        let old_beneficiary = record.beneficiary.clone();
+        record.beneficiary = new_beneficiary.clone();
+        Self::save_escrow_record(&env, escrow_id, &mut record);
+
+        Self::append_escrow_index(&env, &new_beneficiary, escrow_id, false)?;
+
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "beneficiary_updated"), escrow_id),
+            (old_beneficiary, new_beneficiary),
+        );
+
+        Ok(())
     }
 
     pub fn cancel_escrow(env: Env, escrow_id: u64, payer: Address) -> Result<(), EscrowError> {
@@ -452,8 +1249,8 @@ impl EscrowGate {
             .checked_sub(penalty)
             .ok_or(EscrowError::ArithmeticOverflow)?;
 
-        record.status = EscrowStatus::Refunded;
-        env.storage().persistent().set(&key, &record);
+        Self::transition_escrow_status(&env, &mut record, EscrowStatus::Refunded)?;
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -474,6 +1271,16 @@ impl EscrowGate {
             (Symbol::new(&env, "cancelled"), escrow_id),
             (penalty, refund),
         );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_REFUNDED,
+            escrow_id,
+            &record.token,
+            refund,
+            &record.payer,
+            &record.beneficiary,
+            &record.profile_hash,
+        );
         Ok(())
     }
 
@@ -491,7 +1298,7 @@ impl EscrowGate {
         }
         payer.require_auth();
         if rate_per_second <= 0 || duration == 0 {
-            return Err(EscrowError::ZeroAmount);
+            return Err(EscrowError::InvalidStreamParams);
         }
         if !Self::is_token_whitelisted(env.clone(), token.clone()) {
             return Err(EscrowError::TokenNotWhitelisted);
@@ -559,6 +1366,9 @@ impl EscrowGate {
                 last_withdrawn: start,
                 end_time,
                 terminated: false,
+                withdraw_delegate: None,
+                paused_at: None,
+                total_paused_secs: 0,
             },
         );
         env.storage().persistent().extend_ttl(
@@ -580,7 +1390,14 @@ impl EscrowGate {
         Ok(stream_id)
     }
 
-    pub fn stream_withdraw(env: Env, stream_id: u64) -> Result<i128, EscrowError> {
+    /// Allows the stream beneficiary to authorize or revoke a delegate that may
+    /// trigger `stream_withdraw`. Funds always remain payable to the beneficiary.
+    pub fn set_stream_delegate(
+        env: Env,
+        stream_id: u64,
+        recipient: Address,
+        delegate: Option<Address>,
+    ) -> Result<(), EscrowError> {
         let _guard = ReentrancyGuard::enter(&env)?;
         let key = DataKey::Stream(stream_id);
         let mut stream: EscrowStream = env
@@ -588,8 +1405,133 @@ impl EscrowGate {
             .persistent()
             .get(&key)
             .ok_or(EscrowError::EscrowNotFound)?;
-        stream.beneficiary.require_auth();
-        let withdraw_until = env.ledger().timestamp().min(stream.end_time);
+        if recipient != stream.beneficiary {
+            return Err(EscrowError::Unauthorized);
+        }
+        recipient.require_auth();
+        if stream.terminated {
+            return Err(EscrowError::InvalidStatus);
+        }
+        stream.withdraw_delegate = delegate.clone();
+        env.storage().persistent().set(&key, &stream);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "stream_delegate_set"), stream_id),
+            (recipient, delegate),
+        );
+        Ok(())
+    }
+
+    /// Pauses a stream's accrual. Only the stream payer may pause it.
+    pub fn pause_stream(env: Env, stream_id: u64, caller: Address) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        let key = DataKey::Stream(stream_id);
+        let mut stream: EscrowStream = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::EscrowNotFound)?;
+        if caller != stream.payer {
+            return Err(EscrowError::Unauthorized);
+        }
+        caller.require_auth();
+        if stream.terminated {
+            return Err(EscrowError::InvalidStatus);
+        }
+        if stream.paused_at.is_some() {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let now = env.ledger().timestamp();
+        if now >= stream.end_time {
+            return Err(EscrowError::UnlockTimePassed);
+        }
+        stream.paused_at = Some(now);
+        env.storage().persistent().set(&key, &stream);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.events()
+            .publish((Symbol::new(&env, "stream_paused"), stream_id), now);
+        Ok(())
+    }
+
+    /// Resumes a paused stream and extends its end time by the paused interval.
+    /// Only the stream payer may resume it.
+    pub fn resume_stream(env: Env, stream_id: u64, caller: Address) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        let key = DataKey::Stream(stream_id);
+        let mut stream: EscrowStream = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::EscrowNotFound)?;
+        if caller != stream.payer {
+            return Err(EscrowError::Unauthorized);
+        }
+        caller.require_auth();
+        if stream.terminated {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let paused_at = stream.paused_at.ok_or(EscrowError::InvalidStatus)?;
+        let now = env.ledger().timestamp();
+        let paused_duration = now
+            .checked_sub(paused_at)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        stream.total_paused_secs = stream
+            .total_paused_secs
+            .checked_add(paused_duration)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        stream.end_time = stream
+            .end_time
+            .checked_add(paused_duration)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        stream.last_withdrawn = stream
+            .last_withdrawn
+            .checked_add(paused_duration)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        stream.paused_at = None;
+        env.storage().persistent().set(&key, &stream);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "stream_resumed"), stream_id),
+            (paused_duration, stream.end_time),
+        );
+        Ok(())
+    }
+
+    pub fn stream_withdraw(env: Env, stream_id: u64, caller: Address) -> Result<i128, EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        let key = DataKey::Stream(stream_id);
+        let mut stream: EscrowStream = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::EscrowNotFound)?;
+        caller.require_auth();
+        let is_beneficiary = caller == stream.beneficiary;
+        let is_delegate = stream
+            .withdraw_delegate
+            .as_ref()
+            .is_some_and(|delegate| delegate == &caller);
+        if !is_beneficiary && !is_delegate {
+            return Err(EscrowError::Unauthorized);
+        }
+        let now = env.ledger().timestamp();
+        let accrual_cutoff = match stream.paused_at {
+            Some(paused_at) if paused_at < now => paused_at,
+            _ => now,
+        };
+        let withdraw_until = accrual_cutoff.min(stream.end_time);
         let elapsed = withdraw_until
             .checked_sub(stream.last_withdrawn)
             .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -626,22 +1568,27 @@ impl EscrowGate {
             .get(&key)
             .ok_or(EscrowError::EscrowNotFound)?;
         if stream.terminated {
-            return Err(EscrowError::InvalidStatus);
+            return Err(EscrowError::StreamTerminated);
         }
         if payer != stream.payer {
             return Err(EscrowError::Unauthorized);
         }
         payer.require_auth();
         let now = env.ledger().timestamp();
-        if now >= stream.end_time {
+        let effective_now = match stream.paused_at {
+            Some(paused_at) if paused_at < now => paused_at,
+            _ => now,
+        };
+        if effective_now >= stream.end_time {
             return Err(EscrowError::UnlockTimePassed);
         }
         let refund = stream
             .rate_per_second
-            .checked_mul(i128::from(stream.end_time - now))
+            .checked_mul(i128::from(stream.end_time - effective_now))
             .ok_or(EscrowError::ArithmeticOverflow)?;
-        stream.end_time = now;
+        stream.end_time = effective_now;
         stream.terminated = true;
+        stream.paused_at = None;
         env.storage().persistent().set(&key, &stream);
         env.storage().persistent().extend_ttl(
             &key,
@@ -689,14 +1636,24 @@ impl EscrowGate {
         }
 
         if !Self::is_rate_within_limit(&env, escrow_id, &record)? {
-            record.status = EscrowStatus::Disputed;
-            env.storage().persistent().set(&key, &record);
+            Self::transition_escrow_status(&env, &mut record, EscrowStatus::Disputed)?;
+            Self::save_escrow_record(&env, escrow_id, &mut record);
             env.storage()
                 .persistent()
                 .set(&DataKey::RateDispute(escrow_id), &true);
             env.events().publish(
                 (Symbol::new(&env, "rate_dispute"), escrow_id),
-                record.profile_hash,
+                record.profile_hash.clone(),
+            );
+            Self::emit_escrow_event(
+                &env,
+                EVENT_ACTION_DISPUTED,
+                escrow_id,
+                &record.token,
+                record.amount,
+                &record.payer,
+                &record.beneficiary,
+                &record.profile_hash,
             );
             return Ok(());
         }
@@ -720,26 +1677,16 @@ impl EscrowGate {
             .get(&DataKey::Treasury)
             .ok_or(EscrowError::NotInitialized)?;
 
-        let fee_amount = distributable_amount
-            .checked_mul(fee_bps as i128)
-            .ok_or(EscrowError::ArithmeticOverflow)?
-            / BPS_DIVISOR;
         let terms: Option<EscrowTerms> = env
             .storage()
             .persistent()
             .get(&DataKey::EscrowTerms(escrow_id));
-        let referral_fee = if terms
+        let has_referrer = terms
             .as_ref()
             .and_then(|terms| terms.referrer.as_ref())
-            .is_some()
-        {
-            fee_amount
-                .checked_mul(20)
-                .ok_or(EscrowError::ArithmeticOverflow)?
-                / 100
-        } else {
-            0
-        };
+            .is_some();
+        let (fee_amount, referral_fee) =
+            Self::compute_fee_and_referrer(distributable_amount, fee_bps, has_referrer)?;
         let treasury_fee = fee_amount
             .checked_sub(referral_fee)
             .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -764,15 +1711,25 @@ impl EscrowGate {
             );
         }
 
-        record.status = EscrowStatus::Disbursed;
-        env.storage().persistent().set(&key, &record);
+        Self::transition_escrow_status(&env, &mut record, EscrowStatus::Disbursed)?;
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
 
         env.events().publish(
             (Symbol::new(&env, "disbursed"), escrow_id),
-            (record.profile_hash, payout_amount),
+            (record.profile_hash.clone(), payout_amount),
+        );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_RELEASED,
+            escrow_id,
+            &record.token,
+            payout_amount,
+            &record.payer,
+            &anchor_disbursement_address,
+            &record.profile_hash,
         );
 
         Ok(())
@@ -835,10 +1792,16 @@ impl EscrowGate {
             .get(&DataKey::Treasury)
             .ok_or(EscrowError::NotInitialized)?;
 
-        let fee_amount = distributable_base
-            .checked_mul(fee_bps as i128)
-            .ok_or(EscrowError::ArithmeticOverflow)?
-            / BPS_DIVISOR;
+        let terms: Option<EscrowTerms> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EscrowTerms(escrow_id));
+        let has_referrer = terms
+            .as_ref()
+            .and_then(|terms| terms.referrer.as_ref())
+            .is_some();
+        let (fee_amount, referral_fee) =
+            Self::compute_fee_and_referrer(distributable_base, fee_bps, has_referrer)?;
         let distributable = distributable_base
             .checked_sub(fee_amount)
             .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -858,21 +1821,31 @@ impl EscrowGate {
         }
 
         if !Self::is_rate_within_limit(&env, escrow_id, &record)? {
-            record.status = EscrowStatus::Disputed;
-            env.storage().persistent().set(&key, &record);
+            Self::transition_escrow_status(&env, &mut record, EscrowStatus::Disputed)?;
+            Self::save_escrow_record(&env, escrow_id, &mut record);
             env.storage()
                 .persistent()
                 .set(&DataKey::RateDispute(escrow_id), &true);
             env.events().publish(
                 (Symbol::new(&env, "rate_dispute"), escrow_id),
-                record.profile_hash,
+                record.profile_hash.clone(),
+            );
+            Self::emit_escrow_event(
+                &env,
+                EVENT_ACTION_DISPUTED,
+                escrow_id,
+                &record.token,
+                record.amount,
+                &record.payer,
+                &record.beneficiary,
+                &record.profile_hash,
             );
             return Ok(());
         }
 
         // Effects before interactions: mark the escrow terminal first.
-        record.status = EscrowStatus::Disbursed;
-        env.storage().persistent().set(&key, &record);
+        Self::transition_escrow_status(&env, &mut record, EscrowStatus::Disbursed)?;
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -882,22 +1855,6 @@ impl EscrowGate {
             .instance()
             .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
 
-        let terms: Option<EscrowTerms> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::EscrowTerms(escrow_id));
-        let referral_fee = if terms
-            .as_ref()
-            .and_then(|terms| terms.referrer.as_ref())
-            .is_some()
-        {
-            fee_amount
-                .checked_mul(20)
-                .ok_or(EscrowError::ArithmeticOverflow)?
-                / 100
-        } else {
-            0
-        };
         let treasury_fee = fee_amount
             .checked_sub(referral_fee)
             .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -925,7 +1882,17 @@ impl EscrowGate {
 
         env.events().publish(
             (Symbol::new(&env, "disbursed"), escrow_id),
-            (record.profile_hash, distributable),
+            (record.profile_hash.clone(), distributable),
+        );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_RELEASED,
+            escrow_id,
+            &record.token,
+            distributable,
+            &record.payer,
+            &record.beneficiary,
+            &record.profile_hash,
         );
 
         Ok(())
@@ -1002,14 +1969,24 @@ impl EscrowGate {
             );
         }
 
-        record.status = EscrowStatus::Refunded;
-        env.storage().persistent().set(&key, &record);
+        Self::transition_escrow_status(&env, &mut record, EscrowStatus::Refunded)?;
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
 
         env.events()
             .publish((Symbol::new(&env, "refunded"), escrow_id), available_amount);
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_REFUNDED,
+            escrow_id,
+            &record.token,
+            available_amount,
+            &record.payer,
+            &record.beneficiary,
+            &record.profile_hash,
+        );
 
         Ok(())
     }
@@ -1174,7 +2151,7 @@ impl EscrowGate {
         let handled_amount = if amount >= record.amount {
             let fully_clawed = record.amount;
             record.amount = 0;
-            record.status = EscrowStatus::Refunded;
+            Self::transition_escrow_status(&env, &mut record, EscrowStatus::Refunded)?;
             fully_clawed
         } else {
             record.amount = record
@@ -1184,7 +2161,7 @@ impl EscrowGate {
             amount
         };
 
-        env.storage().persistent().set(&key, &record);
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -1219,9 +2196,9 @@ impl EscrowGate {
             let deficit = record.amount - balance;
             record.amount = balance;
             if balance == 0 {
-                record.status = EscrowStatus::Refunded;
+                Self::transition_escrow_status(&env, &mut record, EscrowStatus::Refunded)?;
             }
-            env.storage().persistent().set(&key, &record);
+            Self::save_escrow_record(&env, escrow_id, &mut record);
             env.storage().persistent().extend_ttl(
                 &key,
                 PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -1639,8 +2616,8 @@ impl EscrowGate {
             );
         }
 
-        record.status = EscrowStatus::Disputed;
-        env.storage().persistent().set(&key, &record);
+        Self::transition_escrow_status(&env, &mut record, EscrowStatus::Disputed)?;
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         if is_rate_dispute {
             env.storage()
                 .persistent()
@@ -1654,8 +2631,84 @@ impl EscrowGate {
             (Symbol::new(&env, "dispute_resolved"), escrow_id),
             (payer_amount, beneficiary_amount),
         );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_DISPUTED,
+            escrow_id,
+            &record.token,
+            record.amount,
+            &record.payer,
+            &record.beneficiary,
+            &record.profile_hash,
+        );
 
         Ok(())
+    }
+
+    pub fn attach_dispute_evidence(
+        env: Env,
+        escrow_id: u64,
+        caller: Address,
+        evidence_hash: BytesN<32>,
+    ) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+
+        let record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .ok_or(EscrowError::EscrowNotFound)?;
+
+        if caller != record.payer
+            && caller != record.beneficiary
+            && !Self::check_is_admin(&env, &caller)
+        {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        if record.status != EscrowStatus::Disputed {
+            return Err(EscrowError::InvalidStatus);
+        }
+
+        let key = DataKey::DisputeEvidence(escrow_id);
+        let mut evidence: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+
+        if evidence.len() >= MAX_DISPUTE_EVIDENCE_HASHES {
+            return Err(EscrowError::TooManyDisbursements);
+        }
+
+        evidence.push_back(evidence_hash.clone());
+        env.storage().persistent().set(&key, &evidence);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "dispute_evidence_attached"), escrow_id),
+            (caller, evidence_hash),
+        );
+
+        Ok(())
+    }
+
+    pub fn get_dispute_evidence(env: Env, escrow_id: u64) -> Vec<BytesN<32>> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DisputeEvidence(escrow_id))
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     /// Propose a mutual settlement split between payer and beneficiary.
@@ -1834,8 +2887,8 @@ impl EscrowGate {
             .ok_or(EscrowError::ArithmeticOverflow)?;
 
         // Checks-Effects-Interactions: finalize state before external token transfers.
-        record.status = EscrowStatus::Disbursed;
-        env.storage().persistent().set(&key, &record);
+        Self::transition_escrow_status(&env, &mut record, EscrowStatus::Disbursed)?;
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage().persistent().remove(&proposal_key);
         env.storage()
             .instance()
@@ -1860,6 +2913,16 @@ impl EscrowGate {
         env.events().publish(
             (Symbol::new(&env, "settlement_accepted"), escrow_id),
             (payer_amount, beneficiary_amount),
+        );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_RELEASED,
+            escrow_id,
+            &record.token,
+            distributable,
+            &record.payer,
+            &record.beneficiary,
+            &record.profile_hash,
         );
 
         Ok(())
@@ -1975,14 +3038,24 @@ impl EscrowGate {
         }
 
         if !Self::is_rate_within_limit(&env, escrow_id, &record)? {
-            record.status = EscrowStatus::Disputed;
-            env.storage().persistent().set(&key, &record);
+            Self::transition_escrow_status(&env, &mut record, EscrowStatus::Disputed)?;
+            Self::save_escrow_record(&env, escrow_id, &mut record);
             env.storage()
                 .persistent()
                 .set(&DataKey::RateDispute(escrow_id), &true);
             env.events().publish(
                 (Symbol::new(&env, "rate_dispute"), escrow_id),
-                record.profile_hash,
+                record.profile_hash.clone(),
+            );
+            Self::emit_escrow_event(
+                &env,
+                EVENT_ACTION_DISPUTED,
+                escrow_id,
+                &record.token,
+                record.amount,
+                &record.payer,
+                &record.beneficiary,
+                &record.profile_hash,
             );
             return Ok(());
         }
@@ -2006,26 +3079,16 @@ impl EscrowGate {
             .get(&DataKey::Treasury)
             .ok_or(EscrowError::NotInitialized)?;
 
-        let fee_amount = distributable_amount
-            .checked_mul(fee_bps as i128)
-            .ok_or(EscrowError::ArithmeticOverflow)?
-            / BPS_DIVISOR;
         let terms: Option<EscrowTerms> = env
             .storage()
             .persistent()
             .get(&DataKey::EscrowTerms(escrow_id));
-        let referral_fee = if terms
+        let has_referrer = terms
             .as_ref()
             .and_then(|terms| terms.referrer.as_ref())
-            .is_some()
-        {
-            fee_amount
-                .checked_mul(20)
-                .ok_or(EscrowError::ArithmeticOverflow)?
-                / 100
-        } else {
-            0
-        };
+            .is_some();
+        let (fee_amount, referral_fee) =
+            Self::compute_fee_and_referrer(distributable_amount, fee_bps, has_referrer)?;
         let treasury_fee = fee_amount
             .checked_sub(referral_fee)
             .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -2050,8 +3113,8 @@ impl EscrowGate {
             );
         }
 
-        record.status = EscrowStatus::Disbursed;
-        env.storage().persistent().set(&key, &record);
+        Self::transition_escrow_status(&env, &mut record, EscrowStatus::Disbursed)?;
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -2063,7 +3126,17 @@ impl EscrowGate {
 
         env.events().publish(
             (Symbol::new(&env, "preimage_released"), escrow_id),
-            (record.beneficiary, payout_amount),
+            (record.beneficiary.clone(), payout_amount),
+        );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_RELEASED,
+            escrow_id,
+            &record.token,
+            payout_amount,
+            &record.payer,
+            &record.beneficiary,
+            &record.profile_hash,
         );
 
         Ok(())
@@ -2097,6 +3170,13 @@ impl EscrowGate {
         if record.status != EscrowStatus::Funded {
             return Err(EscrowError::InvalidStatus);
         }
+
+        Self::validate_secondary_beneficiary(
+            &env,
+            &record.payer,
+            &record.beneficiary,
+            &secondary_beneficiary,
+        )?;
 
         let sec_key = DataKey::SecondaryBeneficiary(escrow_id);
         env.storage()
@@ -2165,14 +3245,24 @@ impl EscrowGate {
             .ok_or(EscrowError::SecondaryBeneficiaryNotFound)?;
 
         if !Self::is_rate_within_limit(&env, escrow_id, &record)? {
-            record.status = EscrowStatus::Disputed;
-            env.storage().persistent().set(&key, &record);
+            Self::transition_escrow_status(&env, &mut record, EscrowStatus::Disputed)?;
+            Self::save_escrow_record(&env, escrow_id, &mut record);
             env.storage()
                 .persistent()
                 .set(&DataKey::RateDispute(escrow_id), &true);
             env.events().publish(
                 (Symbol::new(&env, "rate_dispute"), escrow_id),
-                record.profile_hash,
+                record.profile_hash.clone(),
+            );
+            Self::emit_escrow_event(
+                &env,
+                EVENT_ACTION_DISPUTED,
+                escrow_id,
+                &record.token,
+                record.amount,
+                &record.payer,
+                &record.beneficiary,
+                &record.profile_hash,
             );
             return Ok(());
         }
@@ -2196,26 +3286,16 @@ impl EscrowGate {
             .get(&DataKey::Treasury)
             .ok_or(EscrowError::NotInitialized)?;
 
-        let fee_amount = distributable_amount
-            .checked_mul(fee_bps as i128)
-            .ok_or(EscrowError::ArithmeticOverflow)?
-            / BPS_DIVISOR;
         let terms: Option<EscrowTerms> = env
             .storage()
             .persistent()
             .get(&DataKey::EscrowTerms(escrow_id));
-        let referral_fee = if terms
+        let has_referrer = terms
             .as_ref()
             .and_then(|terms| terms.referrer.as_ref())
-            .is_some()
-        {
-            fee_amount
-                .checked_mul(20)
-                .ok_or(EscrowError::ArithmeticOverflow)?
-                / 100
-        } else {
-            0
-        };
+            .is_some();
+        let (fee_amount, referral_fee) =
+            Self::compute_fee_and_referrer(distributable_amount, fee_bps, has_referrer)?;
         let treasury_fee = fee_amount
             .checked_sub(referral_fee)
             .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -2236,8 +3316,8 @@ impl EscrowGate {
             token_client.transfer(&env.current_contract_address(), &fallback, &payout_amount);
         }
 
-        record.status = EscrowStatus::Disbursed;
-        env.storage().persistent().set(&key, &record);
+        Self::transition_escrow_status(&env, &mut record, EscrowStatus::Disbursed)?;
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -2249,7 +3329,17 @@ impl EscrowGate {
 
         env.events().publish(
             (Symbol::new(&env, "fallback_disbursed"), escrow_id),
-            (fallback, payout_amount),
+            (fallback.clone(), payout_amount),
+        );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_RELEASED,
+            escrow_id,
+            &record.token,
+            payout_amount,
+            &record.payer,
+            &fallback,
+            &record.profile_hash,
         );
 
         Ok(())
@@ -2259,12 +3349,158 @@ impl EscrowGate {
         Self::redirect_disbursement(env, escrow_id, caller)
     }
 
+    /// Extends a funded escrow's unlock deadline at the payer's request.
+    pub fn extend_lock_duration(
+        env: Env,
+        escrow_id: u64,
+        caller: Address,
+        extra_seconds: u64,
+    ) -> Result<(), EscrowError> {
+        let key = DataKey::Escrow(escrow_id);
+        let mut record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::EscrowNotFound)?;
+
+        if record.status != EscrowStatus::Funded {
+            return Err(EscrowError::InvalidStatus);
+        }
+        if caller != record.payer {
+            return Err(EscrowError::Unauthorized);
+        }
+        caller.require_auth();
+
+        if extra_seconds == 0 {
+            return Err(EscrowError::InvalidExtension);
+        }
+
+        let now = env.ledger().timestamp();
+        if now >= record.unlock_timestamp {
+            return Err(EscrowError::UnlockTimePassed);
+        }
+
+        let previous_unlock_timestamp = record.unlock_timestamp;
+        record.unlock_timestamp = previous_unlock_timestamp
+            .checked_add(extra_seconds)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+
+        Self::save_escrow_record(&env, escrow_id, &mut record);
+
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "lock_extended"), escrow_id),
+            (
+                previous_unlock_timestamp,
+                record.unlock_timestamp,
+                extra_seconds,
+            ),
+        );
+
+        Ok(())
+    }
+
     pub fn get_escrow(env: Env, escrow_id: u64) -> Result<EscrowRecord, EscrowError> {
         let key = DataKey::Escrow(escrow_id);
         env.storage()
             .persistent()
             .get(&key)
             .ok_or(EscrowError::EscrowNotFound)
+    }
+
+    /// Read-only query helper returning the last ledger sequence number at which
+    /// `escrow_id` was created or underwent a state update (Issue 68).
+    pub fn get_escrow_checkpoint(env: Env, escrow_id: u64) -> Result<u32, EscrowError> {
+        let record = Self::get_escrow(env, escrow_id)?;
+        Ok(record.last_ledger_sequence)
+    }
+
+    /// Reads escrow IDs from a bounded payer or beneficiary index.
+    /// `start` is a zero-based offset into that address's index.
+    fn get_escrows_by_address(
+        env: &Env,
+        address: &Address,
+        start: u64,
+        limit: u32,
+        is_payer: bool,
+    ) -> Vec<u64> {
+        let mut result = Vec::new(env);
+
+        let count_key = if is_payer {
+            DataKey::EscrowPayerIndexCount(address.clone())
+        } else {
+            DataKey::EscrowBeneficiaryIndexCount(address.clone())
+        };
+
+        let count: u64 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let effective_limit = u64::from(limit.min(MAX_PAGE_SIZE));
+
+        if effective_limit == 0 || start >= count {
+            return result;
+        }
+
+        let end = start.saturating_add(effective_limit).min(count);
+        let page_size = u64::from(MAX_PAGE_SIZE);
+
+        for offset in start..end {
+            let page_number = offset / page_size;
+            let slot = (offset % page_size) as u32;
+
+            let page_key = if is_payer {
+                DataKey::EscrowPayerIndex(address.clone(), page_number)
+            } else {
+                DataKey::EscrowBeneficiaryIndex(address.clone(), page_number)
+            };
+
+            let ids: Vec<u64> = env
+                .storage()
+                .persistent()
+                .get(&page_key)
+                .unwrap_or(Vec::new(env));
+
+            if let Some(escrow_id) = ids.get(slot) {
+                if let Some(record) = env
+                    .storage()
+                    .persistent()
+                    .get::<DataKey, EscrowRecord>(&DataKey::Escrow(escrow_id))
+                {
+                    let matches_address = if is_payer {
+                        record.payer == *address
+                    } else {
+                        record.beneficiary == *address
+                    };
+
+                    if matches_address {
+                        result.push_back(escrow_id);
+                    }
+                }
+            }
+        }
+
+        result
+    }
+
+    /// Returns escrow IDs indexed by payer, using a zero-based start offset.
+    pub fn get_escrows_by_payer(env: Env, payer: Address, start: u64, limit: u32) -> Vec<u64> {
+        Self::get_escrows_by_address(&env, &payer, start, limit, true)
+    }
+
+    /// Returns escrow IDs indexed by current beneficiary, using a zero-based start offset.
+    pub fn get_escrows_by_beneficiary(
+        env: Env,
+        beneficiary: Address,
+        start: u64,
+        limit: u32,
+    ) -> Vec<u64> {
+        Self::get_escrows_by_address(&env, &beneficiary, start, limit, false)
     }
 
     /// Paginated, read-only audit export of escrow records.
@@ -2296,6 +3532,31 @@ impl EscrowGate {
         }
 
         page
+    }
+
+    /// Returns the number of escrows created by the contract.
+    pub fn get_escrow_count(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::EscrowCounter)
+            .unwrap_or(0)
+    }
+
+    /// Returns the total escrow count and counts grouped by lifecycle status.
+    pub fn get_contract_summary(env: Env) -> ContractSummary {
+        let count_for = |status: EscrowStatus| -> u64 {
+            env.storage()
+                .instance()
+                .get(&DataKey::EscrowStatusCount(status))
+                .unwrap_or(0)
+        };
+        ContractSummary {
+            total_escrows: Self::get_escrow_count(env.clone()),
+            funded_escrows: count_for(EscrowStatus::Funded),
+            disbursed_escrows: count_for(EscrowStatus::Disbursed),
+            refunded_escrows: count_for(EscrowStatus::Refunded),
+            disputed_escrows: count_for(EscrowStatus::Disputed),
+        }
     }
 
     pub fn get_counter(env: Env) -> u64 {
@@ -2388,7 +3649,154 @@ impl EscrowGate {
         env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0)
     }
 
+    pub fn preview_payout(env: Env, amount: i128, has_referrer: bool) -> (i128, i128, i128) {
+        let fee_bps: u32 = env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0);
+        let (fee_amount, referral_fee) =
+            match Self::compute_fee_and_referrer(amount, fee_bps, has_referrer) {
+                Ok(fees) => fees,
+                Err(_) => {
+                    let fee_amount = amount.saturating_mul(fee_bps as i128) / BPS_DIVISOR;
+                    let referral_fee = if has_referrer {
+                        fee_amount.saturating_mul(20) / 100
+                    } else {
+                        0
+                    };
+                    (fee_amount, referral_fee)
+                }
+            };
+        let payout_amount = amount.saturating_sub(fee_amount);
+        (fee_amount, referral_fee, payout_amount)
+    }
+
     // --- Rate-Limiting Volume Governor (Issue 57) ---
+
+    /// Engages the emergency circuit breaker (Issue 46), halting new escrow
+    /// creation (`create_escrow`, `create_escrow_with_params`,
+    /// `create_escrow_with_proof`, `batch_create_escrows`) until the pause
+    /// expires or an admin lifts it with `unpause_contract`. Refunds and
+    /// releases remain operational. Restricted to multi-admin authorization:
+    /// `caller` must be the primary admin or a registered admin
+    /// (`AdminRegistry`). `duration_seconds` must be in
+    /// `1..=MAX_PAUSE_DURATION_SECONDS` (72 hours) so the pause always
+    /// auto-expires. Returns the expiration timestamp. Re-pausing while
+    /// already paused updates the initiator and expiration.
+    pub fn pause_contract(
+        env: Env,
+        caller: Address,
+        duration_seconds: u64,
+    ) -> Result<u64, EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+        if duration_seconds == 0 || duration_seconds > MAX_PAUSE_DURATION_SECONDS {
+            return Err(EscrowError::InvalidExtension);
+        }
+        let expiration_timestamp = env
+            .ledger()
+            .timestamp()
+            .checked_add(duration_seconds)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        let state = EmergencyPauseState {
+            paused: true,
+            initiator: Some(caller.clone()),
+            expiration_timestamp,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::EmergencyPauseState, &state);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+        env.events().publish(
+            (Symbol::new(&env, "contract_paused"), caller),
+            expiration_timestamp,
+        );
+        Ok(expiration_timestamp)
+    }
+
+    /// Lifts the emergency pause before its expiration (Issue 46).
+    /// Restricted to multi-admin authorization, like `pause_contract`.
+    /// The stored record is retained with `paused == false` for audit.
+    pub fn unpause_contract(env: Env, caller: Address) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+        let mut state = Self::emergency_pause_state(&env);
+        state.paused = false;
+        env.storage()
+            .instance()
+            .set(&DataKey::EmergencyPauseState, &state);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+        env.events()
+            .publish((Symbol::new(&env, "contract_unpaused"), caller), ());
+        Ok(())
+    }
+
+    /// Current emergency-pause state (Issue 46), normalized for auto-expiry:
+    /// after the expiration timestamp passes this reports `paused == false`
+    /// (active) with the last initiator and expiration retained.
+    pub fn get_emergency_pause_state(env: Env) -> EmergencyPauseState {
+        Self::emergency_pause_state(&env)
+    }
+
+    /// Whether new escrow creation is currently halted by the emergency
+    /// circuit breaker (Issue 46), accounting for auto-expiry.
+    pub fn is_paused(env: Env) -> bool {
+        Self::emergency_pause_state(&env).paused
+    }
+
+    /// Sets the minimum escrow amount floor for a token (Issue 266).
+    /// Escrows below the floor revert with `BelowMinimumAmount`, preventing
+    /// dust micro-escrows from bloating persistent storage. A floor of 0
+    /// disables the check for that token. Requires administrator
+    /// authorization (primary or registered multi-admin).
+    pub fn set_min_token_amount(
+        env: Env,
+        caller: Address,
+        token: Address,
+        min_amount: i128,
+    ) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+        if min_amount < 0 {
+            return Err(EscrowError::InvalidDisbursementAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MinTokenAmount(token.clone()), &min_amount);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+        env.events().publish(
+            (Symbol::new(&env, "min_token_amount_set"), token),
+            min_amount,
+        );
+        Ok(())
+    }
+
+    /// Minimum escrow amount floor for a token (Issue 266).
+    /// Returns 0 when no floor is configured (check disabled).
+    pub fn get_min_token_amount(env: Env, token: Address) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MinTokenAmount(token))
+            .unwrap_or(0)
+    }
 
     /// Sets the rolling 1-hour volume limit for a specific token.
     /// A limit of 0 disables the volume limit for that token.
@@ -2923,5 +4331,473 @@ impl EscrowGate {
             .persistent()
             .get(&DataKey::AnchorStake(anchor))
             .ok_or(EscrowError::NoStakeFound)
+    }
+
+    // ── Issue #54: Merkle-proof membership for restricted beneficiary whitelists ─
+
+    /// Admin sets the global SHA-256 Merkle root restricting eligible beneficiaries
+    /// across all corridors that do not define a corridor-specific override.
+    pub fn set_merkle_root(env: Env, caller: Address, root: BytesN<32>) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::BeneficiaryMerkleRoot, &root);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events()
+            .publish((Symbol::new(&env, "merkle_root_set"), caller), root);
+        Ok(())
+    }
+
+    /// Admin clears the global SHA-256 beneficiary Merkle root.
+    pub fn clear_merkle_root(env: Env, caller: Address) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        env.storage()
+            .instance()
+            .remove(&DataKey::BeneficiaryMerkleRoot);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events()
+            .publish((Symbol::new(&env, "merkle_root_cleared"), caller), true);
+        Ok(())
+    }
+
+    /// Returns the currently configured global SHA-256 beneficiary Merkle root, if any.
+    pub fn get_merkle_root(env: Env) -> Option<BytesN<32>> {
+        env.storage()
+            .instance()
+            .get(&DataKey::BeneficiaryMerkleRoot)
+    }
+
+    /// Admin sets a SHA-256 Merkle root restricting eligible beneficiaries for a
+    /// specific token settlement corridor.
+    pub fn set_corridor_merkle_root(
+        env: Env,
+        caller: Address,
+        token: Address,
+        root: BytesN<32>,
+    ) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::CorridorMerkleRoot(token.clone()), &root);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "corridor_root_set"), token),
+            (caller, root),
+        );
+        Ok(())
+    }
+
+    /// Admin removes the corridor-specific SHA-256 Merkle root for `token`.
+    pub fn clear_corridor_merkle_root(
+        env: Env,
+        caller: Address,
+        token: Address,
+    ) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        env.storage()
+            .instance()
+            .remove(&DataKey::CorridorMerkleRoot(token.clone()));
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events()
+            .publish((Symbol::new(&env, "corridor_root_cleared"), token), caller);
+        Ok(())
+    }
+
+    /// Returns the corridor-specific SHA-256 Merkle root for `token`, if configured.
+    pub fn get_corridor_merkle_root(env: Env, token: Address) -> Option<BytesN<32>> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CorridorMerkleRoot(token))
+    }
+
+    /// Returns `true` when `token` is governed by either a corridor-specific or
+    /// global beneficiary Merkle root.
+    pub fn is_corridor_restricted(env: Env, token: Address) -> bool {
+        Self::get_active_merkle_root(&env, &token).is_some()
+    }
+
+    /// Computes the canonical SHA-256 leaf digest for a beneficiary `Address`
+    /// (`sha256(beneficiary.to_xdr())`). Because an XDR-encoded Soroban `Address`
+    /// is 40 or 44 bytes (never 64 bytes), leaf preimages are length-separated
+    /// from 64-byte internal Merkle pair preimages.
+    pub fn compute_beneficiary_leaf(env: Env, beneficiary: Address) -> BytesN<32> {
+        let encoded = beneficiary.to_xdr(&env);
+        env.crypto().sha256(&encoded).into()
+    }
+
+    /// Verifies a SHA-256 sorted-pair Merkle inclusion proof for `leaf` against `root`.
+    ///
+    /// At each level the current digest and proof sibling are sorted
+    /// lexicographically before hashing (`sha256(min(a, b) || max(a, b))`).
+    /// Proofs deeper than `MAX_MERKLE_PROOF_DEPTH` are rejected.
+    pub fn verify_merkle_proof(
+        env: Env,
+        leaf: BytesN<32>,
+        proof: Vec<BytesN<32>>,
+        root: BytesN<32>,
+    ) -> bool {
+        if proof.len() > MAX_MERKLE_PROOF_DEPTH {
+            return false;
+        }
+        let mut computed_hash = leaf;
+        for sibling in proof.iter() {
+            computed_hash = Self::hash_merkle_pair(&env, &computed_hash, &sibling);
+        }
+        computed_hash == root
+    }
+
+    /// Convenience view checking whether `beneficiary` satisfies the active
+    /// Merkle whitelist for `token` given `proof`. Returns `true` if `token`
+    /// is unrestricted.
+    pub fn verify_beneficiary_membership(
+        env: Env,
+        token: Address,
+        beneficiary: Address,
+        proof: Vec<BytesN<32>>,
+    ) -> bool {
+        Self::validate_corridor_beneficiary(&env, &token, &beneficiary, Some(&proof)).is_ok()
+    }
+
+    /// Releases a funded escrow to an anchor disbursement address after
+    /// re-verifying the escrow beneficiary's Merkle inclusion proof against the
+    /// corridor's current active Merkle root (supporting post-creation root rotation).
+    pub fn release_to_anchor_with_proof(
+        env: Env,
+        escrow_id: u64,
+        caller: Address,
+        anchor_disbursement_address: Address,
+        merkle_proof: Vec<BytesN<32>>,
+    ) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+
+        let record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .ok_or(EscrowError::EscrowNotFound)?;
+
+        Self::validate_corridor_beneficiary(
+            &env,
+            &record.token,
+            &record.beneficiary,
+            Some(&merkle_proof),
+        )?;
+
+        Self::release_to_anchor(env, escrow_id, caller, anchor_disbursement_address)
+    }
+
+    // ── Issue #50: Batch escrow creation and settlement ──────────────────────
+
+    /// Creates multiple escrows atomically in a single transaction, aggregating
+    /// token transfers per `(payer, token)` pair into a single cumulative transfer
+    /// to minimize cross-contract invocation and ledger gas overhead.
+    pub fn batch_create_escrows(
+        env: Env,
+        items: Vec<EscrowInitParams>,
+    ) -> Result<Vec<u64>, EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+
+        let count = items.len();
+        if count == 0 {
+            return Err(EscrowError::EmptyDisbursement);
+        }
+        if count > MAX_BATCH_SIZE {
+            return Err(EscrowError::TooManyDisbursements);
+        }
+
+        // Emergency circuit breaker (Issue 46): batch creation must not
+        // bypass the pause that guards single escrow creation.
+        Self::ensure_not_paused(&env)?;
+
+        let current_time = env.ledger().timestamp();
+        let allow_clawback = Self::is_allow_clawback_tokens(env.clone());
+
+        let mut unique_payers: Vec<Address> = Vec::new(&env);
+        let mut payer_token_totals: Vec<(Address, Address, i128)> = Vec::new(&env);
+
+        // Pre-validation & aggregation pass: validate every item before auth,
+        // state mutation, or token movement.
+        for item in items.iter() {
+            if item.amount <= 0 {
+                return Err(EscrowError::ZeroAmount);
+            }
+            // Per-token minimum escrow floor (Issue 266), per item.
+            Self::ensure_min_token_amount(&env, &item.token, item.amount)?;
+            if item.cancellation_penalty_bps > 10_000 {
+                return Err(EscrowError::InvalidBps);
+            }
+            if item.committed_rate.is_some_and(|rate| rate <= 0) {
+                return Err(EscrowError::InvalidCommittedRate);
+            }
+            current_time
+                .checked_add(item.lock_duration)
+                .ok_or(EscrowError::ArithmeticOverflow)?;
+
+            if !Self::is_token_whitelisted(env.clone(), item.token.clone()) {
+                return Err(EscrowError::TokenNotWhitelisted);
+            }
+            if !allow_clawback && Self::is_token_clawback_enabled(env.clone(), item.token.clone()) {
+                return Err(EscrowError::ClawbackNotAllowed);
+            }
+
+            // Enforce restricted-corridor Merkle-proof compliance (Issue 54).
+            Self::validate_corridor_beneficiary(&env, &item.token, &item.beneficiary, None)?;
+
+            let mut seen_payer = false;
+            for existing_payer in unique_payers.iter() {
+                if existing_payer == item.payer {
+                    seen_payer = true;
+                    break;
+                }
+            }
+            if !seen_payer {
+                unique_payers.push_back(item.payer.clone());
+            }
+
+            Self::accumulate_transfer(
+                &mut payer_token_totals,
+                &item.payer,
+                &item.token,
+                item.amount,
+            )?;
+        }
+
+        // Authenticate each distinct payer once.
+        for payer in unique_payers.iter() {
+            payer.require_auth();
+        }
+
+        // Enforce & update rolling 1-hour volume governor per cumulative `(payer, token)` flow.
+        for entry in payer_token_totals.iter() {
+            let (payer, token_addr, cumulative_amount) = entry;
+            let mut tracker: VolumeTracker = env
+                .storage()
+                .instance()
+                .get(&DataKey::TokenVolumeTracker(token_addr.clone()))
+                .unwrap_or(VolumeTracker {
+                    window_start: current_time,
+                    volume: 0,
+                });
+
+            if current_time >= tracker.window_start.saturating_add(ROLLING_WINDOW_SECONDS) {
+                tracker.window_start = current_time;
+                tracker.volume = 0;
+            }
+
+            let volume_limit = Self::get_token_volume_limit(env.clone(), token_addr.clone());
+            if volume_limit > 0 {
+                let is_exempt = Self::check_is_admin(&env, &payer)
+                    || Self::is_institutional_anchor(env.clone(), payer.clone());
+                if !is_exempt {
+                    let projected_volume = tracker
+                        .volume
+                        .checked_add(cumulative_amount)
+                        .ok_or(EscrowError::ArithmeticOverflow)?;
+                    if projected_volume > volume_limit {
+                        return Err(EscrowError::HourlyVolumeLimitExceeded);
+                    }
+                }
+            }
+
+            tracker.volume = tracker
+                .volume
+                .checked_add(cumulative_amount)
+                .ok_or(EscrowError::ArithmeticOverflow)?;
+
+            env.storage()
+                .instance()
+                .set(&DataKey::TokenVolumeTracker(token_addr), &tracker);
+        }
+
+        let start_counter: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::EscrowCounter)
+            .ok_or(EscrowError::NotInitialized)?;
+        let final_counter = start_counter
+            .checked_add(u64::from(count))
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+
+        // Execute ONE cumulative token transfer per `(payer, token)` pair.
+        let contract_address = env.current_contract_address();
+        for entry in payer_token_totals.iter() {
+            let (payer, token_addr, cumulative_amount) = entry;
+            token::Client::new(&env, &token_addr).transfer(
+                &payer,
+                &contract_address,
+                &cumulative_amount,
+            );
+        }
+
+        // Persist all escrow records and terms.
+        let mut created_ids: Vec<u64> = Vec::new(&env);
+        let mut counter = start_counter;
+        for item in items.iter() {
+            counter += 1;
+            let unlock_timestamp = current_time
+                .checked_add(item.lock_duration)
+                .ok_or(EscrowError::ArithmeticOverflow)?;
+
+            let mut record = EscrowRecord {
+                payer: item.payer.clone(),
+                beneficiary: item.beneficiary.clone(),
+                token: item.token.clone(),
+                amount: item.amount,
+                profile_hash: item.profile_hash.clone(),
+                status: EscrowStatus::Funded,
+                unlock_timestamp,
+                last_ledger_sequence: env.ledger().sequence(),
+            };
+
+            let key = DataKey::Escrow(counter);
+            Self::save_escrow_record(&env, counter, &mut record);
+
+            Self::append_escrow_index(&env, &item.payer, counter, true)?;
+            Self::append_escrow_index(&env, &item.beneficiary, counter, false)?;
+
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_EXTEND_TTL_THRESHOLD,
+                PERSISTENT_EXTEND_TTL_AMOUNT,
+            );
+
+            let terms_key = DataKey::EscrowTerms(counter);
+            env.storage().persistent().set(
+                &terms_key,
+                &EscrowTerms {
+                    created_at: current_time,
+                    cancellation_penalty_bps: item.cancellation_penalty_bps,
+                    referrer: item.referrer,
+                    committed_rate: item.committed_rate,
+                    hashlock: item.hashlock.clone(),
+                    secondary_beneficiary: item.secondary_beneficiary.clone(),
+                },
+            );
+            env.storage().persistent().extend_ttl(
+                &terms_key,
+                PERSISTENT_EXTEND_TTL_THRESHOLD,
+                PERSISTENT_EXTEND_TTL_AMOUNT,
+            );
+
+            if let Some(hashlock) = item.hashlock {
+                let h_key = DataKey::Hashlock(counter);
+                env.storage().persistent().set(&h_key, &hashlock);
+                env.storage().persistent().extend_ttl(
+                    &h_key,
+                    PERSISTENT_EXTEND_TTL_THRESHOLD,
+                    PERSISTENT_EXTEND_TTL_AMOUNT,
+                );
+            }
+
+            if let Some(secondary) = item.secondary_beneficiary {
+                let s_key = DataKey::SecondaryBeneficiary(counter);
+                env.storage().persistent().set(&s_key, &secondary);
+                env.storage().persistent().extend_ttl(
+                    &s_key,
+                    PERSISTENT_EXTEND_TTL_THRESHOLD,
+                    PERSISTENT_EXTEND_TTL_AMOUNT,
+                );
+            }
+
+            env.events().publish(
+                (symbol_short!("created"), counter),
+                (item.payer.clone(), item.amount, item.profile_hash.clone()),
+            );
+            Self::emit_escrow_event(
+                &env,
+                EVENT_ACTION_CREATED,
+                counter,
+                &item.token,
+                item.amount,
+                &item.payer,
+                &item.beneficiary,
+                &item.profile_hash,
+            );
+            created_ids.push_back(counter);
+        }
+
+        Self::increment_escrow_status_count(&env, EscrowStatus::Funded, u64::from(count))?;
+        env.storage()
+            .instance()
+            .set(&DataKey::EscrowCounter, &final_counter);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "batch_created"), count),
+            (start_counter + 1, final_counter),
+        );
+
+        Ok(created_ids)
+    }
+
+    /// Iterates through confirmed anchor order IDs and releases each funded
+    /// escrow to its beneficiary in a single transaction, aggregating treasury
+    /// and recipient token transfers per token. Requires primary admin authorization.
+    pub fn batch_release(env: Env, escrow_ids: Vec<u64>) -> Result<(), EscrowError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(EscrowError::NotInitialized)?;
+        Self::batch_release_internal(env, admin, None, escrow_ids)
+    }
+
+    /// Batch-releases confirmed escrow IDs to a single `anchor_disbursement_address`
+    /// with aggregated payout and treasury transfers per token. Caller must be an
+    /// admin or the payer of every escrow in the batch.
+    pub fn batch_release_to_anchor(
+        env: Env,
+        caller: Address,
+        anchor_disbursement_address: Address,
+        escrow_ids: Vec<u64>,
+    ) -> Result<(), EscrowError> {
+        Self::batch_release_internal(env, caller, Some(anchor_disbursement_address), escrow_ids)
     }
 }

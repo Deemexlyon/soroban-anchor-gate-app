@@ -218,6 +218,54 @@ func (s *pgSharedStore) ListAll() []store.EventRecord {
 	return records
 }
 
+func (s *pgSharedStore) ListByStatus(status store.ProcessingState, limit, offset uint32) ([]store.EventRecord, uint32) {
+	all := s.ListAll()
+	filtered := make([]store.EventRecord, 0, len(all))
+	for _, rec := range all {
+		if rec.State == status {
+			filtered = append(filtered, rec)
+		}
+	}
+	return paginateRecords(filtered, limit, offset)
+}
+
+func (s *pgSharedStore) ListByToken(token string, limit, offset uint32) ([]store.EventRecord, uint32) {
+	all := s.ListAll()
+	filtered := make([]store.EventRecord, 0, len(all))
+	for _, rec := range all {
+		if rec.Error == token || strings.Contains(rec.EventID, token) {
+			filtered = append(filtered, rec)
+		}
+	}
+	return paginateRecords(filtered, limit, offset)
+}
+
+func (s *pgSharedStore) ListByPayer(payer string, limit, offset uint32) ([]store.EventRecord, uint32) {
+	all := s.ListAll()
+	filtered := make([]store.EventRecord, 0, len(all))
+	for _, rec := range all {
+		if rec.EventID == payer || rec.Error == payer {
+			filtered = append(filtered, rec)
+		}
+	}
+	return paginateRecords(filtered, limit, offset)
+}
+
+func paginateRecords(records []store.EventRecord, limit, offset uint32) ([]store.EventRecord, uint32) {
+	total := uint32(len(records))
+	if offset > total {
+		offset = total
+	}
+	if limit == 0 || limit > total-offset {
+		limit = total - offset
+	}
+	result := make([]store.EventRecord, 0, limit)
+	for i := offset; i < offset+limit && i < total; i++ {
+		result = append(result, records[i])
+	}
+	return result, total
+}
+
 func (s *pgSharedStore) Close() error {
 	return s.db.Close()
 }
