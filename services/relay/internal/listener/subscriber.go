@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/soroban-anchor-gate/relay/internal/store"
@@ -32,13 +33,25 @@ type EventPayload struct {
 	Timestamp      int64    `json:"timestamp"`
 }
 
+const defaultCheckpointInterval = 1 * time.Second
+
 type EventSubscriber struct {
-	rpcURL     string
-	contractID string
-	httpClient *http.Client
-	store      store.IdempotencyStore
-	logger     *slog.Logger
-	metrics    *telemetry.Metrics
+	rpcURL       string
+	contractID   string
+	httpClient   *http.Client
+	store        store.IdempotencyStore
+	logger       *slog.Logger
+	metrics      *telemetry.Metrics
+	reconnectSM  *ReconnectStateMachine
+	pollInterval time.Duration
+
+	// Ledger checkpoint state: pendingCheckpoint holds the newest processed
+	// ledger not yet persisted, and persists no more often than checkpointInterval.
+	checkpointMu         sync.Mutex
+	checkpointInterval   time.Duration
+	pendingCheckpoint    uint32
+	lastCheckpointAt     time.Time
+	lastCheckpointLedger uint32
 }
 
 type RPCRequest struct {
@@ -128,11 +141,151 @@ type EventValue struct {
 
 func NewEventSubscriber(rpcURL, contractID string, st store.IdempotencyStore, logger *slog.Logger) *EventSubscriber {
 	return &EventSubscriber{
-		rpcURL:     rpcURL,
-		contractID: contractID,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
-		store:      st,
-		logger:     logger,
+		rpcURL:             rpcURL,
+		contractID:         contractID,
+		httpClient:         &http.Client{Timeout: 10 * time.Second},
+		store:              st,
+		logger:             logger,
+		reconnectSM:        NewReconnectStateMachine(DefaultBackoffConfig()),
+		pollInterval:       4 * time.Second,
+		checkpointInterval: defaultCheckpointInterval,
+		lastCheckpointAt:   time.Now(),
+	}
+}
+
+// SetCheckpointInterval configures how often the processed ledger checkpoint is persisted.
+func (s *EventSubscriber) SetCheckpointInterval(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	s.checkpointMu.Lock()
+	s.checkpointInterval = d
+	s.checkpointMu.Unlock()
+}
+
+// CheckpointInterval returns the configured checkpoint persistence interval.
+func (s *EventSubscriber) CheckpointInterval() time.Duration {
+	s.checkpointMu.Lock()
+	defer s.checkpointMu.Unlock()
+	return s.checkpointInterval
+}
+
+// LoadCheckpoint loads the last processed ledger sequence from the idempotency store.
+// It returns 0 when no store is configured or no checkpoint exists yet.
+func (s *EventSubscriber) LoadCheckpoint() uint32 {
+	if s.store == nil {
+		return 0
+	}
+	return s.store.GetCursor()
+}
+
+// SaveCheckpoint persists the last processed ledger sequence to the idempotency store.
+func (s *EventSubscriber) SaveCheckpoint(ledger uint32) error {
+	if s.store == nil || ledger == 0 {
+		return nil
+	}
+
+	s.checkpointMu.Lock()
+	if ledger > s.pendingCheckpoint {
+		s.pendingCheckpoint = ledger
+	}
+	target := s.pendingCheckpoint
+	s.checkpointMu.Unlock()
+
+	return s.persistCheckpoint(target)
+}
+
+// persistCheckpoint writes target to the store unless the store already holds a newer cursor.
+func (s *EventSubscriber) persistCheckpoint(target uint32) error {
+	if s.store == nil || target == 0 {
+		return nil
+	}
+
+	s.checkpointMu.Lock()
+	defer s.checkpointMu.Unlock()
+
+	current := s.store.GetCursor()
+	if current >= target {
+		if s.pendingCheckpoint <= current {
+			s.pendingCheckpoint = 0
+		}
+		s.lastCheckpointLedger = current
+		s.lastCheckpointAt = time.Now()
+		return nil
+	}
+
+	if err := s.store.SetCursor(target); err != nil {
+		// A concurrent writer may have advanced the cursor; treat that as success.
+		if after := s.store.GetCursor(); after >= target {
+			if s.pendingCheckpoint <= after {
+				s.pendingCheckpoint = 0
+			}
+			s.lastCheckpointLedger = after
+			s.lastCheckpointAt = time.Now()
+			return nil
+		}
+		return err
+	}
+
+	if s.pendingCheckpoint <= target {
+		s.pendingCheckpoint = 0
+	}
+	s.lastCheckpointLedger = target
+	s.lastCheckpointAt = time.Now()
+	return nil
+}
+
+// maybeSaveCheckpoint persists ledger only when the configured interval has elapsed.
+func (s *EventSubscriber) maybeSaveCheckpoint(ledger uint32) error {
+	if s.store == nil || ledger == 0 {
+		return nil
+	}
+
+	s.checkpointMu.Lock()
+	if ledger > s.pendingCheckpoint {
+		s.pendingCheckpoint = ledger
+	}
+	due := time.Since(s.lastCheckpointAt) >= s.checkpointInterval
+	target := s.pendingCheckpoint
+	s.checkpointMu.Unlock()
+
+	if !due {
+		return nil
+	}
+	return s.persistCheckpoint(target)
+}
+
+// FlushCheckpoint persists any pending processed ledger immediately.
+func (s *EventSubscriber) FlushCheckpoint() error {
+	s.checkpointMu.Lock()
+	target := s.pendingCheckpoint
+	s.checkpointMu.Unlock()
+	if target == 0 {
+		return nil
+	}
+	return s.persistCheckpoint(target)
+}
+
+// WithBackoffConfig overrides the default exponential backoff configuration.
+func (s *EventSubscriber) WithBackoffConfig(cfg BackoffConfig) *EventSubscriber {
+	s.reconnectSM = NewReconnectStateMachine(cfg)
+	return s
+}
+
+// StateMachine returns the underlying ReconnectStateMachine.
+func (s *EventSubscriber) StateMachine() *ReconnectStateMachine {
+	return s.reconnectSM
+}
+
+// ConnectionState returns the active connection state.
+func (s *EventSubscriber) ConnectionState() ConnectionState {
+	return s.reconnectSM.State()
+}
+
+// SetPollInterval configures the normal polling interval.
+func (s *EventSubscriber) SetPollInterval(d time.Duration) {
+	if d > 0 {
+		s.pollInterval = d
 	}
 }
 
@@ -141,31 +294,145 @@ func (s *EventSubscriber) SetMetrics(metrics *telemetry.Metrics) {
 	s.metrics = metrics
 }
 
-func (s *EventSubscriber) PollEvents(ctx context.Context, eventChan chan<- EventPayload) error {
-	currentLedger := s.store.GetCursor()
+// setCursor persists the ledger cursor and publishes it as the sync height.
+func (s *EventSubscriber) setCursor(ledger uint32) {
+	_ = s.store.SetCursor(ledger)
+	s.metrics.SetProcessedLedger(s.store.GetCursor())
+}
 
-	// If the cursor is uninitialized (<= 1), initialize from the live network tip
-	if currentLedger <= 1 {
-		latest, err := s.GetLatestLedger(ctx)
+// processAndEmitEvent parses an EventItem and dispatches it through idempotency store checks to the channel.
+func (s *EventSubscriber) processAndEmitEvent(ctx context.Context, eventItem EventItem, eventChan chan<- EventPayload) error {
+	payload, err := DecodeDisbursedEvent(eventItem, s.contractID)
+	if err != nil {
+		s.logger.Debug("Skipping unparseable or irrelevant event", "event_id", eventItem.ID, "reason", err)
+		return nil
+	}
+
+	if s.store.IsProcessed(payload.EventID) {
+		s.logger.Info("Duplicate event detected, skipping", "event_id", payload.EventID)
+		return nil
+	}
+
+	if err := s.store.RecordObserved(payload.EventID); err != nil {
+		s.logger.Debug("Event already observed", "event_id", payload.EventID, "error", err)
+	}
+
+	if err := s.store.ClaimForProcessing(payload.EventID); err != nil {
+		s.logger.Warn("Failed to claim event for processing", "event_id", payload.EventID, "error", err)
+		return nil
+	}
+
+	select {
+	case eventChan <- payload:
+		s.logger.Info("Disbursed event claimed and emitted to processing channel", "event_id", payload.EventID, "escrow_id", payload.EscrowID, "amount", payload.PayoutAmount.String())
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// BackfillMissedLedgers polls and processes events across a range of missed ledgers post-reconnection.
+func (s *EventSubscriber) BackfillMissedLedgers(ctx context.Context, fromLedger, toLedger uint32, eventChan chan<- EventPayload) error {
+	s.logger.Info("Starting missed ledgers backfill", "from_ledger", fromLedger, "to_ledger", toLedger)
+	cursor := fromLedger
+
+	for cursor <= toLedger {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		events, latest, err := s.fetchEventsFromRPC(ctx, cursor)
 		if err != nil {
-			s.logger.Warn("Failed to fetch initial latest ledger from RPC, will attempt with default cursor", "cursor", currentLedger, "error", err)
+			return fmt.Errorf("backfill failed at ledger %d: %w", cursor, err)
+		}
+
+		for _, item := range events {
+			if err := s.processAndEmitEvent(ctx, item, eventChan); err != nil {
+				return err
+			}
+		}
+
+		if latest > cursor {
+			cursor = latest + 1
+			if err := s.SaveCheckpoint(latest); err != nil {
+				s.logger.Warn("Failed to persist backfill ledger checkpoint", "ledger", latest, "error", err)
+			}
 		} else {
-			s.logger.Info("Initialized ledger cursor from live network tip", "latest_ledger", latest)
-			_ = s.store.SetCursor(latest)
+			cursor++
+			if err := s.SaveCheckpoint(cursor); err != nil {
+				s.logger.Warn("Failed to persist backfill ledger checkpoint", "ledger", cursor, "error", err)
+			}
+		}
+
+		if latest >= toLedger {
+			break
 		}
 	}
 
-	s.logger.Info("Starting Soroban RPC event polling", "contract_id", s.contractID, "start_ledger", s.store.GetCursor())
+	s.logger.Info("Missed ledgers backfill complete", "final_cursor", s.LoadCheckpoint())
+	return nil
+}
 
-	ticker := time.NewTicker(4 * time.Second)
+func (s *EventSubscriber) PollEvents(ctx context.Context, eventChan chan<- EventPayload) error {
+	s.reconnectSM.Transition(StateConnecting)
+
+	lastProcessed := s.LoadCheckpoint()
+	hasProcessedEvents := s.store != nil && s.store.Count() > 0
+
+	var nextLedger uint32
+	switch {
+	case lastProcessed <= 1:
+		// Cursor is uninitialized: seed from the live network tip.
+		latest, err := s.GetLatestLedger(ctx)
+		if err != nil {
+			s.logger.Warn("Failed to fetch initial latest ledger from RPC, will attempt with default cursor", "cursor", lastProcessed, "error", err)
+			nextLedger = lastProcessed
+		} else {
+			s.logger.Info("Initialized ledger cursor from live network tip", "latest_ledger", latest)
+			if err := s.SaveCheckpoint(latest); err != nil {
+				s.logger.Warn("Failed to persist initial ledger checkpoint", "ledger", latest, "error", err)
+			}
+			nextLedger = latest
+		}
+	case hasProcessedEvents:
+		// Restart recovery: resume right after the last processed ledger to avoid
+		// re-fetching or double-processing already handled events.
+		if lastProcessed == ^uint32(0) {
+			nextLedger = lastProcessed
+		} else {
+			nextLedger = lastProcessed + 1
+		}
+		s.logger.Info("Resuming Soroban RPC event polling from ledger checkpoint",
+			"last_processed_ledger", lastProcessed,
+			"start_ledger", nextLedger,
+		)
+	default:
+		// Start ledger seed with no processed events yet: fetch from the seed itself.
+		nextLedger = lastProcessed
+	}
+
+	s.metrics.SetProcessedLedger(s.store.GetCursor())
+	s.reconnectSM.RecordSuccess()
+	s.logger.Info("Starting Soroban RPC event polling", "contract_id", s.contractID, "start_ledger", nextLedger)
+
+	defer func() {
+		if err := s.FlushCheckpoint(); err != nil {
+			s.logger.Warn("Failed to flush ledger checkpoint on shutdown", "error", err)
+		}
+	}()
+
+	ticker := time.NewTicker(s.pollInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
+			s.reconnectSM.Transition(StateDisconnected)
 			return ctx.Err()
 		case <-ticker.C:
-			currentLedger := s.store.GetCursor()
+			currentLedger := nextLedger
 			events, latestLedger, err := s.fetchEventsFromRPC(ctx, currentLedger)
 			if err != nil {
 				// Handle historical cursor falling behind Soroban RPC retention window
@@ -184,46 +451,91 @@ func (s *EventSubscriber) PollEvents(ctx context.Context, eventChan chan<- Event
 
 					if newLedger > 0 {
 						s.logger.Info("Fast-forwarded ledger cursor to valid RPC window", "new_cursor", newLedger)
-						_ = s.store.SetCursor(newLedger)
+						if err := s.SaveCheckpoint(newLedger); err != nil {
+							s.logger.Warn("Failed to persist recovered ledger checkpoint", "ledger", newLedger, "error", err)
+						}
+						nextLedger = newLedger
 					}
 					continue
 				}
 
-				s.logger.Error("Failed to fetch events from RPC", "error", err)
+				// Connection dropped or RPC failure: enter exponential backoff reconnect state machine
+				s.logger.Warn("Soroban RPC connection dropped, initiating resilient backoff reconnect", "error", err)
+				backoff := s.reconnectSM.RecordFailure(err)
+
+				for {
+					s.logger.Info("Waiting before RPC reconnect attempt",
+						"attempt", s.reconnectSM.Attempts(),
+						"backoff", backoff,
+					)
+					if wErr := s.reconnectSM.WaitForBackoff(ctx, backoff); wErr != nil {
+						s.reconnectSM.Transition(StateDisconnected)
+						return wErr
+					}
+
+					// Probe connectivity
+					latestTip, pErr := s.GetLatestLedger(ctx)
+					if pErr != nil {
+						s.logger.Warn("RPC reconnect probe failed",
+							"attempt", s.reconnectSM.Attempts(),
+							"error", pErr,
+						)
+						backoff = s.reconnectSM.RecordFailure(pErr)
+						continue
+					}
+
+					// Successfully reconnected
+					s.logger.Info("RPC reconnected successfully", "network_tip", latestTip)
+					lastConfirmed := s.LoadCheckpoint()
+					if nextLedger > 0 && nextLedger-1 > lastConfirmed {
+						lastConfirmed = nextLedger - 1
+					}
+
+					// Automatically backfill missed ledgers
+					if latestTip > lastConfirmed {
+						s.reconnectSM.Transition(StateBackfilling)
+						s.logger.Info("Backfilling missed ledgers post-reconnect",
+							"from_ledger", lastConfirmed,
+							"to_ledger", latestTip,
+						)
+						if bErr := s.BackfillMissedLedgers(ctx, lastConfirmed, latestTip, eventChan); bErr != nil {
+							s.logger.Error("Backfill failed during reconnect recovery, will retry", "error", bErr)
+							backoff = s.reconnectSM.RecordFailure(bErr)
+							continue
+						}
+					}
+
+					if err := s.SaveCheckpoint(lastConfirmed); err != nil {
+						s.logger.Warn("Failed to persist ledger checkpoint after reconnect", "ledger", lastConfirmed, "error", err)
+					}
+					if latestTip == ^uint32(0) {
+						nextLedger = latestTip
+					} else if latestTip+1 > nextLedger {
+						nextLedger = latestTip + 1
+					}
+					s.reconnectSM.RecordSuccess()
+					s.logger.Info("Reconnection and missed ledger backfill complete; resumed normal polling")
+					break
+				}
 				continue
 			}
 
+			// Connected state: process fetched events
 			for _, eventItem := range events {
-				payload, err := DecodeDisbursedEvent(eventItem, s.contractID)
-				if err != nil {
-					s.logger.Debug("Skipping unparseable or irrelevant event", "event_id", eventItem.ID, "reason", err)
-					continue
-				}
-
-				if s.store.IsProcessed(payload.EventID) {
-					s.logger.Info("Duplicate event detected, skipping", "event_id", payload.EventID)
-					continue
-				}
-
-				if err := s.store.RecordObserved(payload.EventID); err != nil {
-					s.logger.Debug("Event already observed", "event_id", payload.EventID, "error", err)
-				}
-
-				if err := s.store.ClaimForProcessing(payload.EventID); err != nil {
-					s.logger.Warn("Failed to claim event for processing", "event_id", payload.EventID, "error", err)
-					continue
-				}
-
-				select {
-				case eventChan <- payload:
-					s.logger.Info("Disbursed event claimed and emitted to processing channel", "event_id", payload.EventID, "escrow_id", payload.EscrowID, "amount", payload.PayoutAmount.String())
-				case <-ctx.Done():
-					return ctx.Err()
+				if err := s.processAndEmitEvent(ctx, eventItem, eventChan); err != nil {
+					return err
 				}
 			}
 
-			if latestLedger > currentLedger {
-				_ = s.store.SetCursor(latestLedger)
+			if latestLedger >= currentLedger {
+				if latestLedger == ^uint32(0) {
+					nextLedger = latestLedger
+				} else {
+					nextLedger = latestLedger + 1
+				}
+				if err := s.maybeSaveCheckpoint(latestLedger); err != nil {
+					s.logger.Warn("Failed to persist ledger checkpoint", "ledger", latestLedger, "error", err)
+				}
 			}
 		}
 	}
@@ -276,6 +588,7 @@ func (s *EventSubscriber) GetLatestLedger(ctx context.Context) (uint32, error) {
 		return 0, fmt.Errorf("received empty latest ledger sequence")
 	}
 
+	s.metrics.SetNetworkLedger(rpcResp.Result.Sequence)
 	return rpcResp.Result.Sequence, nil
 }
 
@@ -334,6 +647,7 @@ func (s *EventSubscriber) fetchEventsFromRPC(ctx context.Context, startLedger ui
 		return nil, 0, fmt.Errorf("RPC error code %d: %s", rpcResp.Error.Code, rpcResp.Error.Message)
 	}
 
+	s.metrics.SetNetworkLedger(rpcResp.Result.LatestLedger)
 	return rpcResp.Result.Events, rpcResp.Result.LatestLedger, nil
 }
 

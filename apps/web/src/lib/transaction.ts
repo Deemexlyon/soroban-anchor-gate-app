@@ -1,6 +1,7 @@
 import {
   Address,
   Contract,
+  Networks,
   StrKey,
   Transaction,
   TransactionBuilder,
@@ -214,7 +215,7 @@ export async function buildInitialTransaction(
 export async function simulateAndPrepareTransaction(
   server: rpc.Server,
   tx: Transaction
-): Promise<{ preparedTx: Transaction; simulation: rpc.Api.SimulateTransactionResponse }> {
+): Promise<{ preparedTx: Transaction; simulation: rpc.Api.SimulateTransactionSuccessResponse }> {
   const sim = await server.simulateTransaction(tx);
 
   if (rpc.Api.isSimulationError(sim)) {
@@ -291,4 +292,41 @@ export async function pollTransactionConfirmation(
       (maxAttempts * intervalMs) / 1000
     }s. Please check Stellar Expert for ledger finality.`
   );
+}
+
+// Keep escrow IDs lossless across route parsing and ScVal encoding.
+export function escrowIdValue(id: bigint) {
+  if (id < 0n || id > 0xffffffffffffffffn) throw new Error("Invalid escrow ID");
+  return nativeToScVal(id, { type: "u64" });
+}
+
+export function buildProposeSettlementCall(contract: string, id: bigint, caller: string, payerBps: number) {
+  if (!Number.isInteger(payerBps) || payerBps < 0 || payerBps > 10000) {
+    throw new Error("Payer share must be 0 to 10000 whole basis points");
+  }
+  return new Contract(contract).call("propose_settlement_by", escrowIdValue(id),
+    new Address(caller).toScVal(), nativeToScVal(payerBps, { type: "u32" }));
+}
+
+export function buildAcceptSettlementCall(contract: string, id: bigint, caller: string) {
+  return new Contract(contract).call("accept_settlement_by", escrowIdValue(id), new Address(caller).toScVal());
+}
+
+export async function verifyPreimage(secret: string, commitment: Uint8Array) {
+  const bytes = new TextEncoder().encode(secret);
+  if (!bytes.length || commitment.length !== 32) throw new Error("Invalid secret or commitment");
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  if (!digest.every((b, i) => b === commitment[i])) throw new Error("Secret does not match the hashlock");
+  return bytes;
+}
+
+export function buildReleaseWithPreimageCall(contract: string, id: bigint, bytes: Uint8Array) {
+  if (!bytes.length) throw new Error("Empty preimage");
+  return new Contract(contract).call("release_with_preimage", escrowIdValue(id), xdr.ScVal.scvBytes(bytes));
+}
+
+/** Builds the Stellar Expert explorer URL for a confirmed transaction hash. */
+export function getStellarExpertTxUrl(networkPassphrase: string, txHash: string): string {
+  const network = networkPassphrase.trim() === Networks.PUBLIC ? "public" : "testnet";
+  return `https://stellar.expert/explorer/${network}/tx/${encodeURIComponent(txHash)}`;
 }

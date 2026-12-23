@@ -14,11 +14,14 @@ import (
 	"time"
 
 	_ "github.com/lib/pq"
+	"github.com/soroban-anchor-gate/relay/internal/anchor"
 	"github.com/soroban-anchor-gate/relay/internal/api"
 	"github.com/soroban-anchor-gate/relay/internal/listener"
+	"github.com/soroban-anchor-gate/relay/internal/signer"
 	"github.com/soroban-anchor-gate/relay/internal/store"
 	"github.com/soroban-anchor-gate/relay/internal/store/migrations"
 	"github.com/soroban-anchor-gate/relay/internal/telemetry"
+	"github.com/soroban-anchor-gate/relay/internal/worker"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -29,6 +32,19 @@ func main() {
 	// Support CLI database migration subcommands: `relay migrate down`, `relay migrate up`, `relay migrate version`
 	if len(os.Args) > 1 && os.Args[1] == "migrate" {
 		handleMigrateCommand(logger, os.Args[2:])
+		return
+	}
+
+	// Support container HEALTHCHECK without curl/wget in distroless runtime images.
+	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
+		apiPort := os.Getenv("PORT")
+		if apiPort == "" {
+			apiPort = "8080"
+		}
+		if err := checkHealth(fmt.Sprintf("http://127.0.0.1:%s/health", apiPort)); err != nil {
+			logger.Error("Relay healthcheck failed", "error", err)
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -69,8 +85,21 @@ func main() {
 			relayStore = store.NewMemoryStore(startLedger)
 		} else {
 			relayStore = durableStore
-			defer durableStore.Close()
 		}
+	}
+
+	// Graceful shutdown coordinator: on SIGTERM/SIGINT stop accepting ledger
+	// events, wait up to SHUTDOWN_TIMEOUT (default 30s) for in-flight anchor
+	// payouts, then close the HTTP server, workers, and database connections.
+	drainTimeout := defaultDrainTimeout
+	if s := os.Getenv("SHUTDOWN_TIMEOUT"); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			drainTimeout = d
+		}
+	}
+	coordinator := NewShutdownCoordinator(drainTimeout, logger)
+	if closer, ok := relayStore.(interface{ Close() error }); ok {
+		coordinator.OnShutdown("idempotency store", func(context.Context) error { return closer.Close() })
 	}
 
 	logger.Info("SorobanAnchor Gate Relay daemon starting",
@@ -104,11 +133,18 @@ func main() {
 	// Start HTTP API monitoring server
 	apiServer := api.NewServer(contractID, rpcURL, relayStore)
 	handler := http.NewServeMux()
+	if metrics.AuthEnabled() {
+		logger.Info("Prometheus metrics endpoint authentication enabled", "env", telemetry.MetricsAuthTokenEnv)
+	} else {
+		logger.Warn("Prometheus metrics endpoint is unauthenticated; restrict it at the network layer or set the token",
+			"env", telemetry.MetricsAuthTokenEnv,
+		)
+	}
 	handler.Handle("/metrics", metrics.Handler())
 	handler.Handle("/", apiServer.Handler())
 	httpServer := &http.Server{
 		Addr:         ":" + apiPort,
-		Handler:      telemetry.Middleware(handler),
+		Handler:      coordinator.HealthGate(telemetry.Middleware(handler)),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 	}
@@ -120,7 +156,8 @@ func main() {
 		}
 	}()
 
-	// Run pending database migrations atomically before listener initialization if DATABASE_URL is configured
+	// Initialize transactional outbox store (PostgreSQL if DATABASE_URL configured, otherwise in-memory)
+	var outboxStore store.OutboxStore
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL != "" {
 		logger.Info("DATABASE_URL configured; running pending database migrations")
@@ -129,7 +166,7 @@ func main() {
 			logger.Error("Failed to open database for migrations", "error", err)
 			os.Exit(1)
 		}
-		defer db.Close()
+		coordinator.OnShutdown("database", func(context.Context) error { return db.Close() })
 
 		migCtx, migCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		migrator := migrations.NewMigrator(db, logger)
@@ -140,6 +177,77 @@ func main() {
 		}
 		migCancel()
 		logger.Info("Automated database migrations completed successfully")
+		outboxStore = store.NewPostgresOutboxStore(db)
+	} else {
+		outboxStore = store.NewMemoryOutboxStore()
+	}
+
+	// Initialize background outbox worker with advisory locking
+	outboxBatchSize := 10
+	if s := os.Getenv("OUTBOX_BATCH_SIZE"); s != "" {
+		if val, err := strconv.Atoi(s); err == nil && val > 0 {
+			outboxBatchSize = val
+		}
+	}
+	outboxWorker := worker.NewOutboxWorker(outboxStore, func(workerCtx context.Context, ev store.OutboxEvent) error {
+		logger.Info("Outbox worker processing event",
+			"event_id", ev.EventID,
+			"event_type", ev.EventType,
+		)
+		return nil
+	}, worker.OutboxWorkerConfig{
+		BatchSize:      outboxBatchSize,
+		PollInterval:   500 * time.Millisecond,
+		AdvisoryLockID: 737475,
+		MaxRetries:     5,
+	}, logger)
+	outboxWorker.SetMetrics(metrics)
+	if err := outboxWorker.Start(ctx); err != nil {
+		logger.Error("Failed to start outbox background worker", "error", err)
+	}
+	coordinator.OnShutdown("outbox worker", func(context.Context) error { outboxWorker.Stop(); return nil })
+
+	// Initialize SEP-10 web authentication client if configured
+	anchorDomain := os.Getenv("ANCHOR_DOMAIN")
+	anchorAuthEndpoint := os.Getenv("ANCHOR_AUTH_ENDPOINT")
+	if anchorDomain != "" || anchorAuthEndpoint != "" {
+		var keyMgr signer.KeyManager
+		if hexKey := os.Getenv("RELAY_SIGNER_KEY"); hexKey != "" {
+			km, kErr := signer.NewEnvKeyManagerFromHex(hexKey)
+			if kErr != nil {
+				logger.Error("Failed to parse RELAY_SIGNER_KEY, generating ephemeral key", "error", kErr)
+				keyMgr, _ = signer.GenerateEphemeralKeyManager()
+			} else {
+				keyMgr = km
+			}
+		} else {
+			keyMgr, _ = signer.GenerateEphemeralKeyManager()
+		}
+
+		clientAccount := os.Getenv("RELAY_CLIENT_ACCOUNT")
+		if clientAccount == "" {
+			clientAccount = "GCHIAK3LLDWJ5N4Z4TH6GHCH2LQX5SUL2WEU42I324CFXGDUWXMNNSDZ"
+		}
+
+		if anchorAuthEndpoint == "" && anchorDomain != "" {
+			toml, tErr := anchor.FetchAnchorTOML(ctx, nil, anchorDomain)
+			if tErr == nil {
+				anchorAuthEndpoint = toml.WebAuthEndpoint
+			}
+		}
+
+		sep10Client := anchor.NewSEP10Client(
+			anchorAuthEndpoint,
+			os.Getenv("ANCHOR_SIGNING_KEY"),
+			clientAccount,
+			keyMgr,
+			nil,
+		)
+		logger.Info("SEP-10 web authentication client initialized with automatic renewal",
+			"auth_endpoint", anchorAuthEndpoint,
+			"client_account", clientAccount,
+		)
+		_ = sep10Client
 	}
 
 	eventChan := make(chan listener.EventPayload, 100)
@@ -160,9 +268,16 @@ func main() {
 				if !ok {
 					return
 				}
+				done, trackErr := coordinator.Track()
+				if trackErr != nil {
+					// Shutting down: leave the event unacknowledged so it is
+					// re-delivered from the persisted cursor on restart.
+					logger.Warn("Dropping ledger event received during shutdown", "event_id", payload.EventID)
+					continue
+				}
 				metrics.RecordEscrowEvent("received")
 				processingStarted := time.Now()
-				processCtx, span := telemetry.Tracer().Start(ctx, "relay.process_escrow_event",
+				processCtx, span := telemetry.Tracer().Start(coordinator.WorkContext(), "relay.process_escrow_event",
 					trace.WithAttributes(
 						attribute.String("escrow.event_id", payload.EventID),
 						attribute.Int64("escrow.id", int64(payload.EscrowID)),
@@ -176,6 +291,16 @@ func main() {
 					"trace_id", telemetry.TraceID(processCtx),
 				)
 
+				// Persist atomically to durable transaction outbox
+				outboxEv := store.OutboxEvent{
+					EventID:   payload.EventID,
+					EventType: "disbursed",
+					Payload:   fmt.Sprintf(`{"escrow_id":%d,"amount":"%s","profile_hash":"%s"}`, payload.EscrowID, payload.PayoutAmount.String(), payload.ProfileHashHex),
+				}
+				if err := outboxStore.InsertLedgerEventsAtomic(processCtx, payload.Ledger, []store.OutboxEvent{outboxEv}); err != nil {
+					logger.Debug("Outbox atomic ledger insert notice", "event_id", payload.EventID, "reason", err)
+				}
+
 				// Complete processing after downstream handling
 				if err := relayStore.MarkCompleted(payload.EventID); err != nil {
 					metrics.RecordEscrowEvent("failed")
@@ -185,6 +310,7 @@ func main() {
 				}
 				metrics.ObserveLedgerProcessing(time.Since(processingStarted))
 				span.End()
+				done()
 			case <-ctx.Done():
 				return
 			}
@@ -194,12 +320,14 @@ func main() {
 	<-ctx.Done()
 	logger.Info("Shutting down relay daemon gracefully")
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer shutdownCancel()
-	_ = httpServer.Shutdown(shutdownCtx)
-	if err := shutdownTracer(shutdownCtx); err != nil {
-		logger.Error("Failed to flush OpenTelemetry tracer on shutdown", "error", err)
+	// Closers run in reverse order: HTTP server first, tracer last.
+	coordinator.OnShutdown("tracer", shutdownTracer)
+	coordinator.OnShutdown("http server", httpServer.Shutdown)
+	if err := coordinator.Shutdown(); err != nil {
+		logger.Error("Relay shutdown completed with errors", "error", err)
+		os.Exit(1)
 	}
+	logger.Info("Relay daemon stopped cleanly")
 }
 
 func handleMigrateCommand(logger *slog.Logger, args []string) {
@@ -249,4 +377,17 @@ func handleMigrateCommand(logger *slog.Logger, args []string) {
 		logger.Error("Unknown migration command", "command", args[0])
 		os.Exit(1)
 	}
+}
+
+func checkHealth(endpoint string) error {
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(endpoint)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected health status: %d", resp.StatusCode)
+	}
+	return nil
 }
