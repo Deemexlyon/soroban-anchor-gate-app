@@ -15,15 +15,24 @@ import {
   Address,
   Contract,
   Operation,
-  StrKey,
   TransactionBuilder,
   nativeToScVal,
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
 import { createHash } from "crypto";
-import { validateNetworkConfig, validateRpcUrl } from "./config";
+import {
+  validateHorizonUrl,
+  validateNetworkConfig,
+  validateRpcUrl,
+} from "./config";
 import type { NetworkName } from "./config";
+import {
+  assertContractId,
+  assertPositiveStroops,
+  isValidStellarAddress,
+  ValidationError,
+} from "./validation";
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -39,6 +48,8 @@ export interface ClientConfig {
   network?: NetworkName;
   /** Soroban RPC endpoint used to simulate and submit transactions. */
   rpcUrl: string;
+  /** Optional Horizon endpoint associated with the selected network. */
+  horizonUrl?: string;
   /** Stellar network passphrase, for example `Test SDF Network ; September 2015`. */
   networkPassphrase: string;
 }
@@ -187,10 +198,9 @@ export function validateClientConfig(config: ClientConfig): void {
   if (!config || typeof config !== "object") {
     throw new TypeError("Client configuration is required");
   }
-  if (!config.contractId || !StrKey.isValidContract(config.contractId)) {
-    throw new Error(`Invalid contract ID format: ${config.contractId}`);
-  }
+  assertContractId(config.contractId, "Client config contractId");
   validateRpcUrl(config.rpcUrl);
+  if (config.horizonUrl !== undefined) validateHorizonUrl(config.horizonUrl);
   if (
     typeof config.networkPassphrase !== "string" ||
     config.networkPassphrase.trim() === ""
@@ -207,9 +217,7 @@ export function validateClientConfig(config: ClientConfig): void {
  * @returns `true` when the address has a valid StrKey encoding.
  */
 export function isValidAddress(address: string): boolean {
-  return (
-    StrKey.isValidEd25519PublicKey(address) || StrKey.isValidContract(address)
-  );
+  return isValidStellarAddress(address);
 }
 
 /**
@@ -301,6 +309,81 @@ export function formatTokenAmount(
   const fractionalPart = str.slice(str.length - decimals).replace(/0+$/, "");
   return fractionalPart ? `${integerPart}.${fractionalPart}` : integerPart;
 }
+
+/** Result of splitting an escrow amount between payer and beneficiary. */
+export interface ArbiterSplit {
+  /** Amount returned to the payer, rounded down like Soroban integer division. */
+  readonly payerAmount: bigint;
+  /** Remaining amount sent to the beneficiary; absorbs any rounding remainder. */
+  readonly beneficiaryAmount: bigint;
+}
+
+const BPS_DENOMINATOR = 10_000;
+const I128_MAX = (1n << 127n) - 1n;
+
+/**
+ * Computes the arbiter dispute split with the same integer math as the
+ * contract's `resolve_dispute` method.
+ *
+ * `payerAmount` is `floor(totalAmount * payerBps / 10_000)` and
+ * `beneficiaryAmount` is `totalAmount - payerAmount`, so the two amounts always
+ * sum to `totalAmount` with no stroops lost to rounding. Zero-fee splits
+ * (`payerBps = 0`) and full-refund splits (`payerBps = 10_000`) are valid.
+ *
+ * @param totalAmount - Non-negative escrowed amount in stroops (`i128`).
+ * @param payerBps - Share awarded to the payer, in basis points.
+ * @param beneficiaryBps - Share awarded to the beneficiary; defaults to the
+ *   remainder of 10,000 basis points.
+ * @returns The exact payer and beneficiary amounts.
+ * @throws {ValidationError} If the total is outside `0..=i128::MAX`, the
+ *   basis points are non-integers or negative, or the shares do not sum to
+ *   10,000.
+ */
+export function computeArbiterSplit(
+  totalAmount: bigint,
+  payerBps: number,
+  beneficiaryBps: number = BPS_DENOMINATOR - payerBps
+): ArbiterSplit {
+  if (
+    typeof totalAmount !== "bigint" ||
+    totalAmount < 0n ||
+    totalAmount > I128_MAX
+  ) {
+    throw new ValidationError(
+      "totalAmount must be a non-negative bigint within the i128 range"
+    );
+  }
+  if (!Number.isInteger(payerBps) || !Number.isInteger(beneficiaryBps)) {
+    throw new ValidationError("Dispute split basis points must be integers");
+  }
+  if (
+    payerBps < 0 ||
+    beneficiaryBps < 0 ||
+    payerBps > BPS_DENOMINATOR ||
+    beneficiaryBps > BPS_DENOMINATOR
+  ) {
+    throw new ValidationError(
+      "Dispute split basis points must be between 0 and 10,000"
+    );
+  }
+  if (payerBps + beneficiaryBps !== BPS_DENOMINATOR) {
+    throw new ValidationError(
+      "Dispute split basis points must sum to exactly 10,000 (100%)"
+    );
+  }
+
+  const payerAmount =
+    (totalAmount * BigInt(payerBps)) / BigInt(BPS_DENOMINATOR);
+  return {
+    payerAmount,
+    beneficiaryAmount: totalAmount - payerAmount,
+  };
+}
+
+/**
+ * Alias for {@link computeArbiterSplit} used by UI and arbiter helpers.
+ */
+export const computeSplit = computeArbiterSplit;
 
 /**
  * Client for building Soroban invocations targeting the Anchor Gate escrow
@@ -414,13 +497,9 @@ export class EscrowGateClient {
     if (!isValidAddress(params.token)) {
       throw new Error(`Invalid token address: ${params.token}`);
     }
-    if (params.amount <= 0n) {
-      throw new Error("Amount must be greater than zero");
-    }
+    assertPositiveStroops(params.amount, "Amount");
     validateProfileHashHex(params.profileHashHex);
-    if (params.lockDurationSeconds <= 0n) {
-      throw new Error("Lock duration must be greater than zero");
-    }
+    assertPositiveStroops(params.lockDurationSeconds, "Lock duration");
 
     const hashBytes = Buffer.from(params.profileHashHex, "hex");
 
@@ -640,13 +719,18 @@ export class EscrowGateClient {
 }
 
 export * from "./crypto";
+export * from "./validation";
 export {
   createClientConfig,
   createNetworkConfig,
   MAINNET,
+  normalizeHorizonUrl,
+  normalizeRpcUrl,
   STANDALONE,
   TESTNET,
+  validateHorizonUrl,
   validateNetworkConfig,
+  validateRpcUrl,
 } from "./config";
 export type {
   NetworkConfig,
