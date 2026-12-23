@@ -126,6 +126,23 @@ pub struct SettlementProposal {
     pub payer_bps: u32,
 }
 
+/// N-of-M arbiter quorum configured for an escrow dispute (Issue 43).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArbiterQuorum {
+    pub arbiters: Vec<Address>,
+    pub threshold: u32,
+}
+
+/// In-flight arbiter votes for an escrow dispute (Issue 43).
+/// All recorded voters agree on the same payer/basis-points split.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArbiterVoteState {
+    pub split_bps: u32,
+    pub voters: Vec<Address>,
+}
+
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
@@ -188,6 +205,11 @@ pub enum DataKey {
     EmergencyPauseState,
     // Minimum escrow amount floor per token (Issue 266)
     MinTokenAmount(Address),
+    MinLockDuration,
+    MaxLockDuration,
+    // Arbiter dispute quorum voting (Issue 43)
+    ArbiterQuorum(u64),
+    ArbiterVotes(u64),
 }
 
 /// Emergency circuit-breaker state (Issue 46).

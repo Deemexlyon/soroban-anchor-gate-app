@@ -4239,55 +4239,28 @@ fn test_kyc_oracle_trust_and_timestamp_validation() {
 fn test_kyc_attestation_end_to_end() {
     let env = Env::default();
     env.mock_all_auths();
-    let (client, _, admin, treasury, payer, _, _, _) = setup_test_env(&env, 1_000);
+    let (client, _, admin, treasury, payer, _, _, _, _) = setup_test_env(&env, 1_000);
     client.init(&admin, &treasury, &0);
 
-    // Generate a deterministic Ed25519 key pair using a fixed seed.
-    // This ensures reproducible test vectors across test runs.
-    let seed = BytesN::from_array(&env, &[42u8; 32]);
-    let oracle_keypair = soroban_sdk::crypto::ed25519_sign(&env, &seed);
-    // Extract the public key from the signature operation.
-    // We use the seed directly as the secret key for deterministic signing.
-    let oracle_secret = seed;
-    let oracle_pk = soroban_sdk::crypto::ed25519_public_key(&oracle_secret);
-
-    let oracle_pubkey_bytes = BytesN::from_array(&env, &oracle_pk);
+    // Deterministic Ed25519 test vector over profile_hash || attested_at (LE u64).
+    let oracle_pubkey: [u8; 32] = [
+        221, 43, 124, 216, 32, 27, 187, 89, 198, 117, 174, 27, 102, 107, 13, 188, 35, 230, 43, 237,
+        97, 7, 136, 238, 222, 75, 161, 230, 98, 71, 220, 120,
+    ];
+    let signature_bytes: [u8; 64] = [
+        43, 235, 114, 21, 39, 167, 86, 5, 229, 93, 43, 240, 177, 246, 196, 109, 89, 22, 132, 68,
+        90, 235, 119, 33, 133, 38, 44, 211, 110, 232, 75, 9, 213, 232, 5, 195, 56, 37, 253, 36,
+        126, 55, 33, 126, 155, 111, 87, 97, 192, 202, 184, 213, 218, 246, 246, 98, 6, 248, 175,
+        113, 217, 46, 124, 6,
+    ];
+    let oracle_pubkey_bytes = BytesN::from_array(&env, &oracle_pubkey);
+    let signature = BytesN::from_array(&env, &signature_bytes);
     let profile_hash = BytesN::from_array(&env, &[1u8; 32]);
     let timestamp = 1_700_000_000u64;
+    env.ledger().with_mut(|l| l.timestamp = timestamp + 1_000);
 
-    // Register the oracle as a trusted KYC oracle (admin only).
     client.register_kyc_oracle(&admin, &oracle_pubkey_bytes, &true);
 
-    // Build the KYC commitment payload (domain-separated, binary-encoded).
-    // The payload format matches what the contract's verify_kyc_attestation expects.
-    let payload = {
-        let mut buf = Vec::new(&env);
-        // Domain separator: "SOROBAN_ANCHOR_GATE_KYC_V1\0"
-        soroban_sdk::symbol_short!("SOROBAN_ANCHOR_GATE_KYC_V1\0").append(&mut buf);
-        // User address bytes (as UTF-8)
-        let user_addr_bytes = payer.to_bytes();
-        buf.append(&mut user_addr_bytes.clone());
-        // Separator byte 0x00
-        buf.push_back(0u8);
-        // Profile hash (32 bytes)
-        buf.append(&mut profile_hash.clone());
-        // Timestamp as 8-byte big-endian
-        let ts_bytes = soroban_sdk::BytesN::from_array(&env, &timestamp.to_be_bytes());
-        buf.append(&mut ts_bytes.clone());
-        buf
-    };
-
-    // Sign the payload with the oracle's Ed25519 key.
-    let signature = soroban_sdk::crypto::ed25519_sign(&env, &oracle_secret, &payload);
-
-    // Verify the signature is valid - this should succeed.
-    let verification = soroban_sdk::crypto::ed25519_verify(&env, &oracle_pk, &signature, &payload);
-    assert!(
-        verification,
-        "ed25519 signature verification should succeed with genuine signature"
-    );
-
-    // Submit the signed attestation to the contract for verification.
     let attestation = client.try_verify_kyc_attestation(
         &payer,
         &profile_hash,
@@ -4297,36 +4270,23 @@ fn test_kyc_attestation_end_to_end() {
     );
     assert!(
         attestation.is_ok(),
-        "try_verify_kyc_attestation should succeed with genuine Ed25519 signature: {:?}",
-        attestation.err
+        "try_verify_kyc_attestation should succeed with genuine Ed25519 signature"
     );
 
-    // Assert the stored attestation matches what was submitted.
     let stored = client.get_kyc_attestation(&payer);
-    assert!(
-        attestation.is_ok(),
-        "get_kyc_attestation should return the verified attestation"
-    );
-    // Note: we assert the attestation fields match below if needed.
+    assert_eq!(stored.profile_hash, profile_hash);
+    assert_eq!(stored.oracle_pubkey, oracle_pubkey_bytes);
+    assert_eq!(stored.attested_at, timestamp);
 
-    // Verify that a tampered signature fails.
-    let mut tampered_payload = payload.clone();
-    // Tamper with the timestamp (flip the last byte).
-    if let Some(last) = tampered_payload.last_mut() {
-        *last ^= 0x01;
-    }
-    let tampered_attestation = client.try_verify_kyc_attestation(
+    // A signature over a different timestamp must be rejected.
+    let tampered = client.try_verify_kyc_attestation(
         &payer,
         &profile_hash,
-        &timestamp,
+        &(timestamp + 1),
         &signature,
         &oracle_pubkey_bytes,
     );
-    // The tampered signature should be rejected.
-    assert!(
-        tampered_attestation.is_err(),
-        "try_verify_kyc_attestation should fail with tampered signature"
-    );
+    assert!(tampered.is_err());
 }
 
 #[test]
@@ -7057,4 +7017,302 @@ fn test_non_positive_oracle_rate_rejected_with_specific_code() {
         Err(Ok(EscrowError::InvalidOracleRate))
     );
     assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::Funded);
+}
+
+// --- Issue 43: Arbiter dispute multi-signature threshold voting ---
+
+fn setup_arbiter_escrow<'a>(
+    env: &'a Env,
+    amount: i128,
+    arbiters: &Vec<Address>,
+    threshold: u32,
+) -> (
+    EscrowGateClient<'a>,
+    Address,
+    Address,
+    Address,
+    Address,
+    u64,
+    TokenClient<'a>,
+) {
+    let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(env, amount);
+    client.init(&admin, &treasury, &0);
+    let profile_hash = BytesN::from_array(env, &[42u8; 32]);
+    let escrow_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &amount,
+        &profile_hash,
+        &100,
+    );
+    client.configure_arbiter_quorum(&admin, &escrow_id, arbiters, &threshold);
+    (
+        client,
+        contract_id,
+        admin,
+        payer,
+        beneficiary,
+        escrow_id,
+        token_client,
+    )
+}
+
+#[test]
+fn test_arbiter_quorum_2_of_3_matching_votes_distribute() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let a1 = Address::generate(&env);
+    let a2 = Address::generate(&env);
+    let a3 = Address::generate(&env);
+    let arbiters = vec![&env, a1.clone(), a2.clone(), a3.clone()];
+    let (client, contract_id, _admin, payer, beneficiary, escrow_id, token_client) =
+        setup_arbiter_escrow(&env, 10_000, &arbiters, 2);
+
+    client.submit_arbiter_vote(&escrow_id, &a1, &6_000);
+    assert_eq!(token_client.balance(&contract_id), 10_000);
+    assert_eq!(token_client.balance(&payer), 0);
+
+    client.submit_arbiter_vote(&escrow_id, &a2, &6_000);
+    assert_eq!(token_client.balance(&payer), 6_000);
+    assert_eq!(token_client.balance(&beneficiary), 4_000);
+    assert_eq!(token_client.balance(&contract_id), 0);
+    assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::Disputed);
+}
+
+#[test]
+fn test_arbiter_quorum_3_of_5_matching_votes_distribute() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let arbiters_vec = vec![
+        &env,
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+    let a1 = arbiters_vec.get(0).unwrap();
+    let a2 = arbiters_vec.get(1).unwrap();
+    let a3 = arbiters_vec.get(2).unwrap();
+    let (client, contract_id, _admin, payer, beneficiary, escrow_id, token_client) =
+        setup_arbiter_escrow(&env, 10_000, &arbiters_vec, 3);
+
+    client.submit_arbiter_vote(&escrow_id, &a1, &7_000);
+    client.submit_arbiter_vote(&escrow_id, &a2, &7_000);
+    assert_eq!(token_client.balance(&payer), 0);
+    assert_eq!(token_client.balance(&contract_id), 10_000);
+
+    client.submit_arbiter_vote(&escrow_id, &a3, &7_000);
+    assert_eq!(token_client.balance(&payer), 7_000);
+    assert_eq!(token_client.balance(&beneficiary), 3_000);
+    assert_eq!(token_client.balance(&contract_id), 0);
+}
+
+#[test]
+fn test_arbiter_quorum_below_threshold_no_transfer() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let a1 = Address::generate(&env);
+    let a2 = Address::generate(&env);
+    let a3 = Address::generate(&env);
+    let arbiters = vec![&env, a1.clone(), a2.clone(), a3];
+    let (client, contract_id, _admin, payer, beneficiary, escrow_id, token_client) =
+        setup_arbiter_escrow(&env, 10_000, &arbiters, 2);
+
+    client.submit_arbiter_vote(&escrow_id, &a1, &5_000);
+    assert_eq!(token_client.balance(&contract_id), 10_000);
+    assert_eq!(token_client.balance(&payer), 0);
+    assert_eq!(token_client.balance(&beneficiary), 0);
+    assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::Funded);
+}
+
+#[test]
+fn test_arbiter_quorum_mismatched_splits_do_not_combine() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let a1 = Address::generate(&env);
+    let a2 = Address::generate(&env);
+    let a3 = Address::generate(&env);
+    let arbiters = vec![&env, a1.clone(), a2.clone(), a3];
+    let (client, contract_id, _admin, payer, beneficiary, escrow_id, token_client) =
+        setup_arbiter_escrow(&env, 10_000, &arbiters, 2);
+
+    client.submit_arbiter_vote(&escrow_id, &a1, &6_000);
+    let res = client.try_submit_arbiter_vote(&escrow_id, &a2, &4_000);
+    assert_eq!(res, Err(Ok(EscrowError::InvalidDisputeSplit)));
+    assert_eq!(token_client.balance(&contract_id), 10_000);
+    assert_eq!(token_client.balance(&payer), 0);
+
+    // A matching vote from a2 still completes the quorum.
+    client.submit_arbiter_vote(&escrow_id, &a2, &6_000);
+    assert_eq!(token_client.balance(&payer), 6_000);
+    assert_eq!(token_client.balance(&beneficiary), 4_000);
+}
+
+#[test]
+fn test_arbiter_quorum_rejects_non_arbiter_vote() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let a1 = Address::generate(&env);
+    let a2 = Address::generate(&env);
+    let a3 = Address::generate(&env);
+    let outsider = Address::generate(&env);
+    let arbiters = vec![&env, a1, a2, a3];
+    let (client, contract_id, _admin, _payer, _beneficiary, escrow_id, token_client) =
+        setup_arbiter_escrow(&env, 10_000, &arbiters, 2);
+
+    let res = client.try_submit_arbiter_vote(&escrow_id, &outsider, &6_000);
+    assert_eq!(res, Err(Ok(EscrowError::Unauthorized)));
+    assert_eq!(token_client.balance(&contract_id), 10_000);
+}
+
+#[test]
+fn test_arbiter_quorum_vote_without_authorization_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let a1 = Address::generate(&env);
+    let a2 = Address::generate(&env);
+    let a3 = Address::generate(&env);
+    let arbiters = vec![&env, a1.clone(), a2.clone(), a3];
+    let (client, contract_id, _admin, _payer, _beneficiary, escrow_id, token_client) =
+        setup_arbiter_escrow(&env, 10_000, &arbiters, 2);
+
+    // Remove mocked auths so require_auth for the arbiter must be satisfied.
+    env.mock_auths(&[]);
+    let res = client.try_submit_arbiter_vote(&escrow_id, &a1, &6_000);
+    assert!(res.is_err());
+    assert_eq!(token_client.balance(&contract_id), 10_000);
+
+    // With auth restored, the same vote succeeds and starts the tally.
+    env.mock_all_auths();
+    client.submit_arbiter_vote(&escrow_id, &a1, &6_000);
+    client.submit_arbiter_vote(&escrow_id, &a2, &6_000);
+    assert_eq!(token_client.balance(&contract_id), 0);
+}
+
+#[test]
+fn test_arbiter_quorum_rejects_duplicate_vote() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let a1 = Address::generate(&env);
+    let a2 = Address::generate(&env);
+    let a3 = Address::generate(&env);
+    let arbiters = vec![&env, a1.clone(), a2.clone(), a3];
+    let (client, contract_id, _admin, _payer, _beneficiary, escrow_id, token_client) =
+        setup_arbiter_escrow(&env, 10_000, &arbiters, 2);
+
+    client.submit_arbiter_vote(&escrow_id, &a1, &6_000);
+    let res = client.try_submit_arbiter_vote(&escrow_id, &a1, &6_000);
+    assert_eq!(res, Err(Ok(EscrowError::DuplicateArbiterVote)));
+    // Duplicate did not count toward the threshold.
+    assert_eq!(token_client.balance(&contract_id), 10_000);
+
+    client.submit_arbiter_vote(&escrow_id, &a2, &6_000);
+    assert_eq!(token_client.balance(&contract_id), 0);
+}
+
+#[test]
+fn test_arbiter_quorum_invalid_config_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 10_000);
+    client.init(&admin, &treasury, &0);
+    let profile_hash = BytesN::from_array(&env, &[43u8; 32]);
+    let escrow_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile_hash,
+        &100,
+    );
+
+    let a1 = Address::generate(&env);
+    let a2 = Address::generate(&env);
+
+    let empty: Vec<Address> = Vec::new(&env);
+    assert_eq!(
+        client.try_configure_arbiter_quorum(&admin, &escrow_id, &empty, &1),
+        Err(Ok(EscrowError::InvalidArbiterQuorum))
+    );
+
+    let two = vec![&env, a1.clone(), a2.clone()];
+    assert_eq!(
+        client.try_configure_arbiter_quorum(&admin, &escrow_id, &two, &0),
+        Err(Ok(EscrowError::InvalidArbiterQuorum))
+    );
+    assert_eq!(
+        client.try_configure_arbiter_quorum(&admin, &escrow_id, &two, &3),
+        Err(Ok(EscrowError::InvalidArbiterQuorum))
+    );
+
+    let dup = vec![&env, a1.clone(), a1.clone()];
+    assert_eq!(
+        client.try_configure_arbiter_quorum(&admin, &escrow_id, &dup, &1),
+        Err(Ok(EscrowError::InvalidArbiterQuorum))
+    );
+
+    // Non-admin cannot configure the quorum.
+    assert_eq!(
+        client.try_configure_arbiter_quorum(&payer, &escrow_id, &two, &1),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // Valid configuration succeeds.
+    assert!(client
+        .try_configure_arbiter_quorum(&admin, &escrow_id, &two, &1)
+        .is_ok());
+
+    // Split ratio above 10_000 bps is rejected.
+    assert_eq!(
+        client.try_submit_arbiter_vote(&escrow_id, &a1, &10_001),
+        Err(Ok(EscrowError::InvalidBps))
+    );
+}
+
+#[test]
+fn test_arbiter_quorum_distributes_only_once() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let a1 = Address::generate(&env);
+    let a2 = Address::generate(&env);
+    let a3 = Address::generate(&env);
+    let arbiters = vec![&env, a1.clone(), a2.clone(), a3.clone()];
+    let (client, contract_id, admin, payer, beneficiary, escrow_id, token_client) =
+        setup_arbiter_escrow(&env, 10_000, &arbiters, 2);
+
+    client.submit_arbiter_vote(&escrow_id, &a1, &5_000);
+    client.submit_arbiter_vote(&escrow_id, &a2, &5_000);
+    assert_eq!(token_client.balance(&payer), 5_000);
+    assert_eq!(token_client.balance(&beneficiary), 5_000);
+    assert_eq!(token_client.balance(&contract_id), 0);
+
+    // Repeated submission after quorum completion fails and moves no funds.
+    assert_eq!(
+        client.try_submit_arbiter_vote(&escrow_id, &a3, &5_000),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        client.try_submit_arbiter_vote(&escrow_id, &a1, &5_000),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(
+        client.try_resolve_dispute(&escrow_id, &admin, &5_000, &5_000),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(token_client.balance(&payer), 5_000);
+    assert_eq!(token_client.balance(&beneficiary), 5_000);
+    assert_eq!(token_client.balance(&contract_id), 0);
 }

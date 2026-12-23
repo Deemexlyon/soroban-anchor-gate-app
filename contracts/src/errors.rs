@@ -69,4 +69,12 @@ pub enum EscrowError {
     InvalidExtension = 46,
     /// An internal storage collection was read out of bounds, indicating corrupted state.
     StorageCorrupted = 47,
+    // Arbiter dispute quorum voting (Issue 43)
+    /// The configured arbiter quorum is empty, has duplicate arbiters, or its
+    /// threshold is outside 1..=M.
+    InvalidArbiterQuorum = 48,
+    /// This arbiter has already voted on the dispute.
+    DuplicateArbiterVote = 49,
+    /// No arbiter quorum is configured for this escrow.
+    ArbiterQuorumNotFound = 50,
 }
