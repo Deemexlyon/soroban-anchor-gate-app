@@ -65,6 +65,9 @@ export const ESCROW_CONTRACT_ERRORS: Record<number, { name: string; explanation:
   45: { name: "StreamTerminated", explanation: "The payment stream has already been terminated." },
   46: { name: "InvalidExtension", explanation: "An unlock-time extension of zero seconds was requested." },
   47: { name: "StorageCorrupted", explanation: "An internal storage collection was read out of bounds, indicating corrupted state." },
+  48: { name: "InvalidArbiterQuorum", explanation: "The arbiter quorum configuration is invalid: the list must be non-empty and unique, with a threshold between 1 and the number of arbiters." },
+  49: { name: "DuplicateArbiterVote", explanation: "This arbiter has already voted on the dispute." },
+  50: { name: "ArbiterQuorumNotFound", explanation: "No arbiter quorum is configured for this escrow dispute." },
 };
 
 /** Explanations for Soroban host error categories (`Error(<Type>, <Code>)`). */

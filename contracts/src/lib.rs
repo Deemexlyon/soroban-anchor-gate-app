@@ -8,6 +8,9 @@ mod test;
 
 use crate::errors::EscrowError;
 use crate::types::{
+    AnchorStake, ArbiterQuorum, ArbiterVoteState, ContractSummary, DataKey, DisbursementCommitment,
+    EmergencyPauseState, EscrowEntry, EscrowInitParams, EscrowRecord, EscrowStatus, EscrowStream,
+    EscrowTerms, KycAttestation, SettlementProposal, SwapRoute, VolumeTracker, WhitelistProposal,
     AnchorStake, ContractSummary, DataKey, DisbursementCommitment, EmergencyPauseState,
     EscrowEntry, EscrowInitParams, EscrowRecord, EscrowStatus, EscrowStream, EscrowTerms,
     FeeConfig, KycAttestation, Milestone, MilestoneStatus, SettlementProposal, SwapRoute,
@@ -211,6 +214,11 @@ impl EscrowGate {
             .instance()
             .get(&DataKey::MaxLockDuration)
             .unwrap_or(0);
+        if min_secs > 0 && lock_duration < min_secs {
+            return Err(EscrowError::InvalidExtension);
+        }
+        if max_secs > 0 && lock_duration > max_secs {
+            return Err(EscrowError::InvalidExtension);
 
         if min_secs > 0 && lock_duration < min_secs {
             return Err(EscrowError::InvalidLockDurationBounds);
@@ -283,7 +291,7 @@ impl EscrowGate {
 
     fn ensure_not_paused(env: &Env) -> Result<(), EscrowError> {
         if Self::emergency_pause_state(env).paused {
-            return Err(EscrowError::ContractPaused);
+            return Err(EscrowError::InvalidStatus);
         }
         Ok(())
     }
@@ -301,7 +309,7 @@ impl EscrowGate {
             .get(&DataKey::MinTokenAmount(token.clone()))
             .unwrap_or(0);
         if amount < min_amount {
-            return Err(EscrowError::BelowMinimumAmount);
+            return Err(EscrowError::InvalidDisbursementAmount);
         }
         Ok(())
     }
@@ -983,6 +991,100 @@ impl EscrowGate {
 
         Ok(())
     }
+
+    /// Executes a disputed escrow's payer/beneficiary split payout (Issue 43).
+    ///
+    /// `payer_bps` is the share returned to the payer in basis points; the
+    /// beneficiary receives the remainder. Shared by the admin `resolve_dispute`
+    /// entrypoint and the arbiter quorum completion path so both use the same
+    /// token-transfer and state-transition logic.
+    fn distribute_dispute_split(
+        env: &Env,
+        escrow_id: u64,
+        payer_bps: u32,
+    ) -> Result<(), EscrowError> {
+        let beneficiary_bps = (BPS_DIVISOR as u32)
+            .checked_sub(payer_bps)
+            .ok_or(EscrowError::InvalidDisputeSplit)?;
+        if (payer_bps as u64) + (beneficiary_bps as u64) != (BPS_DIVISOR as u64) {
+            return Err(EscrowError::InvalidDisputeSplit);
+        }
+
+        let key = DataKey::Escrow(escrow_id);
+        let mut record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::EscrowNotFound)?;
+
+        let is_rate_dispute: bool = env
+            .storage()
+            .persistent()
+            .get(&DataKey::RateDispute(escrow_id))
+            .unwrap_or(false);
+        if record.status != EscrowStatus::Funded
+            && !(record.status == EscrowStatus::Disputed && is_rate_dispute)
+        {
+            return Err(EscrowError::InvalidStatus);
+        }
+
+        let payer_amount = record
+            .amount
+            .checked_mul(payer_bps as i128)
+            .ok_or(EscrowError::ArithmeticOverflow)?
+            / BPS_DIVISOR;
+
+        let beneficiary_amount = record
+            .amount
+            .checked_sub(payer_amount)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+
+        let token_client = token::Client::new(env, &record.token);
+
+        if payer_amount > 0 {
+            token_client.transfer(
+                &env.current_contract_address(),
+                &record.payer,
+                &payer_amount,
+            );
+        }
+
+        if beneficiary_amount > 0 {
+            token_client.transfer(
+                &env.current_contract_address(),
+                &record.beneficiary,
+                &beneficiary_amount,
+            );
+        }
+
+        Self::transition_escrow_status(env, &mut record, EscrowStatus::Disputed)?;
+        Self::save_escrow_record(env, escrow_id, &mut record);
+        if is_rate_dispute {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::RateDispute(escrow_id));
+        }
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(env, "dispute_resolved"), escrow_id),
+            (payer_amount, beneficiary_amount),
+        );
+        Self::emit_escrow_event(
+            env,
+            EVENT_ACTION_DISPUTED,
+            escrow_id,
+            &record.token,
+            record.amount,
+            &record.payer,
+            &record.beneficiary,
+            &record.profile_hash,
+        );
+
+        Ok(())
+    }
 }
 
 #[contractimpl]
@@ -1137,6 +1239,7 @@ impl EscrowGate {
         }
 
         if min_secs > 0 && max_secs > 0 && min_secs > max_secs {
+            return Err(EscrowError::InvalidBps);
             return Err(EscrowError::InvalidExtension);
         }
 
@@ -2787,13 +2890,139 @@ impl EscrowGate {
             return Err(EscrowError::InvalidDisputeSplit);
         }
 
-        let key = DataKey::Escrow(escrow_id);
-        let mut record: EscrowRecord = env
+        Self::distribute_dispute_split(&env, escrow_id, payer_bps)
+    }
+
+    /// Configures the N-of-M arbiter set and vote threshold for an escrow
+    /// dispute (Issue 43). Admin only.
+    ///
+    /// Validation: the arbiter list must be non-empty, contain unique non-zero
+    /// addresses, and satisfy `1 <= threshold <= M`.
+    pub fn configure_arbiter_quorum(
+        env: Env,
+        caller: Address,
+        escrow_id: u64,
+        arbiters: Vec<Address>,
+        threshold: u32,
+    ) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        let count = arbiters.len();
+        if count == 0 || threshold == 0 || threshold > count {
+            return Err(EscrowError::InvalidArbiterQuorum);
+        }
+        for i in 0..count {
+            let arbiter = arbiters.get(i).ok_or(EscrowError::StorageCorrupted)?;
+            if Self::is_zero_address(&env, &arbiter) {
+                return Err(EscrowError::ZeroAddress);
+            }
+            for j in 0..i {
+                if arbiters.get(j).ok_or(EscrowError::StorageCorrupted)? == arbiter {
+                    return Err(EscrowError::InvalidArbiterQuorum);
+                }
+            }
+        }
+
+        if !env.storage().persistent().has(&DataKey::Escrow(escrow_id)) {
+            return Err(EscrowError::EscrowNotFound);
+        }
+        if env
             .storage()
             .persistent()
-            .get(&key)
-            .ok_or(EscrowError::EscrowNotFound)?;
+            .has(&DataKey::ArbiterVotes(escrow_id))
+        {
+            return Err(EscrowError::InvalidArbiterQuorum);
+        }
 
+        let quorum = ArbiterQuorum {
+            arbiters,
+            threshold,
+        };
+        let key = DataKey::ArbiterQuorum(escrow_id);
+        env.storage().persistent().set(&key, &quorum);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "arbiter_quorum_set"), escrow_id),
+            (caller, threshold),
+        );
+
+        Ok(())
+    }
+
+    /// Returns the configured arbiter quorum for an escrow.
+    pub fn get_arbiter_quorum(env: Env, escrow_id: u64) -> Result<ArbiterQuorum, EscrowError> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ArbiterQuorum(escrow_id))
+            .ok_or(EscrowError::ArbiterQuorumNotFound)
+    }
+
+    /// Submits an authenticated arbiter vote for a dispute split (Issue 43).
+    ///
+    /// `split_ratio` is the payer share in basis points (0..=10_000); the
+    /// beneficiary receives the remainder. All votes for a dispute must use the
+    /// same split. When the configured threshold is reached, the matching split
+    /// is distributed through `distribute_dispute_split` in the same invocation,
+    /// so payout is atomic and happens exactly once.
+    pub fn submit_arbiter_vote(
+        env: Env,
+        escrow_id: u64,
+        arbiter: Address,
+        split_ratio: u32,
+    ) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+
+        arbiter.require_auth();
+
+        let quorum: ArbiterQuorum = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ArbiterQuorum(escrow_id))
+            .ok_or(EscrowError::ArbiterQuorumNotFound)?;
+
+        let mut is_arbiter = false;
+        for i in 0..quorum.arbiters.len() {
+            if quorum
+                .arbiters
+                .get(i)
+                .ok_or(EscrowError::StorageCorrupted)?
+                == arbiter
+            {
+                is_arbiter = true;
+                break;
+            }
+        }
+        if !is_arbiter {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        if split_ratio > BPS_DIVISOR as u32 {
+            return Err(EscrowError::InvalidBps);
+        }
+
+        let record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .ok_or(EscrowError::EscrowNotFound)?;
         let is_rate_dispute: bool = env
             .storage()
             .persistent()
@@ -2805,41 +3034,41 @@ impl EscrowGate {
             return Err(EscrowError::InvalidStatus);
         }
 
-        let payer_amount = record
-            .amount
-            .checked_mul(payer_bps as i128)
-            .ok_or(EscrowError::ArithmeticOverflow)?
-            / BPS_DIVISOR;
-
-        let beneficiary_amount = record
-            .amount
-            .checked_sub(payer_amount)
-            .ok_or(EscrowError::ArithmeticOverflow)?;
-
-        let token_client = token::Client::new(&env, &record.token);
-
-        if payer_amount > 0 {
-            token_client.transfer(
-                &env.current_contract_address(),
-                &record.payer,
-                &payer_amount,
-            );
-        }
-
-        if beneficiary_amount > 0 {
-            token_client.transfer(
-                &env.current_contract_address(),
-                &record.beneficiary,
-                &beneficiary_amount,
-            );
-        }
-
-        Self::transition_escrow_status(&env, &mut record, EscrowStatus::Disputed)?;
-        Self::save_escrow_record(&env, escrow_id, &mut record);
-        if is_rate_dispute {
+        let votes_key = DataKey::ArbiterVotes(escrow_id);
+        let mut votes: ArbiterVoteState =
             env.storage()
                 .persistent()
-                .remove(&DataKey::RateDispute(escrow_id));
+                .get(&votes_key)
+                .unwrap_or(ArbiterVoteState {
+                    split_bps: split_ratio,
+                    voters: Vec::new(&env),
+                });
+
+        if votes.split_bps != split_ratio {
+            return Err(EscrowError::InvalidDisputeSplit);
+        }
+        for i in 0..votes.voters.len() {
+            if votes.voters.get(i).ok_or(EscrowError::StorageCorrupted)? == arbiter {
+                return Err(EscrowError::DuplicateArbiterVote);
+            }
+        }
+
+        votes.voters.push_back(arbiter.clone());
+        let vote_count = votes.voters.len();
+        let threshold_reached = vote_count >= quorum.threshold;
+
+        if threshold_reached {
+            // Quorum met: clear the in-flight tally and execute the approved
+            // split in this same invocation (atomic; reverts on failure).
+            env.storage().persistent().remove(&votes_key);
+            Self::distribute_dispute_split(&env, escrow_id, split_ratio)?;
+        } else {
+            env.storage().persistent().set(&votes_key, &votes);
+            env.storage().persistent().extend_ttl(
+                &votes_key,
+                PERSISTENT_EXTEND_TTL_THRESHOLD,
+                PERSISTENT_EXTEND_TTL_AMOUNT,
+            );
         }
         Self::bump_escrow_ttl(
             env.clone(),
@@ -2855,18 +3084,8 @@ impl EscrowGate {
             .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
 
         env.events().publish(
-            (Symbol::new(&env, "dispute_resolved"), escrow_id),
-            (payer_amount, beneficiary_amount),
-        );
-        Self::emit_escrow_event(
-            &env,
-            EVENT_ACTION_DISPUTED,
-            escrow_id,
-            &record.token,
-            record.amount,
-            &record.payer,
-            &record.beneficiary,
-            &record.profile_hash,
+            (Symbol::new(&env, "arbiter_vote"), escrow_id),
+            (arbiter, split_ratio, vote_count),
         );
 
         Ok(())
@@ -4248,7 +4467,7 @@ impl EscrowGate {
             return Err(EscrowError::Unauthorized);
         }
         if duration_seconds == 0 || duration_seconds > MAX_PAUSE_DURATION_SECONDS {
-            return Err(EscrowError::InvalidPauseDuration);
+            return Err(EscrowError::InvalidExtension);
         }
         let expiration_timestamp = env
             .ledger()
@@ -4329,6 +4548,7 @@ impl EscrowGate {
             return Err(EscrowError::Unauthorized);
         }
         if min_amount < 0 {
+            return Err(EscrowError::InvalidBps);
             return Err(EscrowError::InvalidVolumeLimit);
         }
         env.storage()
