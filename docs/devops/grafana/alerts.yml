@@ -1,0 +1,37 @@
+# Prometheus alert rules for the relay. Load with `rule_files` (see prometheus.yml).
+groups:
+  - name: soroban-anchor-relay
+    rules:
+      - alert: RelayDown
+        expr: up{job="soroban-anchor-relay"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Relay metrics endpoint is not reachable
+
+      - alert: RelayLedgerSyncLagging
+        # Ledgers close about every 5 seconds, so 60 is roughly 5 minutes behind.
+        expr: relay_latest_network_ledger - relay_last_processed_ledger > 60
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Relay is {{ $value }} ledgers behind the network
+
+      - alert: RelayLedgerSyncStalled
+        # Also fires when the RPC node is unreachable and neither gauge moves.
+        expr: changes(relay_last_processed_ledger[5m]) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Relay ledger cursor has not advanced for 10 minutes
+
+      - alert: RelayRPCErrors
+        expr: sum by (instance, method) (rate(rpc_errors_total[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sustained RPC errors for {{ $labels.method }}"

@@ -126,8 +126,25 @@ pub struct SettlementProposal {
     pub payer_bps: u32,
 }
 
+/// N-of-M arbiter quorum configured for an escrow dispute (Issue 43).
 #[contracttype]
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArbiterQuorum {
+    pub arbiters: Vec<Address>,
+    pub threshold: u32,
+}
+
+/// In-flight arbiter votes for an escrow dispute (Issue 43).
+/// All recorded voters agree on the same payer/basis-points split.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArbiterVoteState {
+    pub split_bps: u32,
+    pub voters: Vec<Address>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
 pub enum DataKey {
     Admin,
     Treasury,
@@ -193,6 +210,12 @@ pub enum DataKey {
     // Escrow lock duration bounds
     MinLockDuration,
     MaxLockDuration,
+    // Arbiter dispute quorum voting (Issue 43)
+    ArbiterQuorum(u64),
+    ArbiterVotes(u64),
+    // Admin-configurable escrow lock duration bounds
+    MinLockDuration,
+    MaxLockDuration,
 }
 
 /// Emergency circuit-breaker state (Issue 46).
@@ -235,4 +258,34 @@ pub struct AnchorStake {
     pub token: Address,
     pub amount: i128,
     pub staked_at: u64,
+}
+
+/// Lifecycle state of a single escrow milestone tranche (Issue 45).
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MilestoneStatus {
+    Pending,
+    Approved,
+    Refunded,
+}
+
+/// One tranche of a milestone-gated escrow (Issue 45).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Milestone {
+    pub amount: i128,
+    pub description_hash: BytesN<32>,
+    pub status: MilestoneStatus,
+}
+
+/// Platform fee configuration with optional timelocked rate update (Issue 44).
+///
+/// `pending_fee_change`, when present, holds two `u64` values:
+/// `[proposed_fee_bps, proposed_at_timestamp]`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeConfig {
+    pub fee_recipient: Address,
+    pub fee_bps: u32,
+    pub pending_fee_change: Option<Vec<u64>>,
 }

@@ -68,6 +68,9 @@ export const ESCROW_CONTRACT_ERRORS: Record<number, { name: string; explanation:
   48: { name: "ContractPaused", explanation: "New escrow creation is paused by the emergency circuit breaker. Wait for the pause to expire or ask an admin to unpause." },
   49: { name: "BelowMinimumAmount", explanation: "The escrow amount is below the minimum allowed for this token." },
   50: { name: "InvalidLockDurationBounds", explanation: "The requested lock duration is outside the allowed minimum or maximum bounds." },
+  48: { name: "InvalidArbiterQuorum", explanation: "The arbiter quorum configuration is invalid: the list must be non-empty and unique, with a threshold between 1 and the number of arbiters." },
+  49: { name: "DuplicateArbiterVote", explanation: "This arbiter has already voted on the dispute." },
+  50: { name: "ArbiterQuorumNotFound", explanation: "No arbiter quorum is configured for this escrow dispute." },
 };
 
 /** Explanations for Soroban host error categories (`Error(<Type>, <Code>)`). */
@@ -326,35 +329,79 @@ export function SimulationModal({ open, state, actionLabel, onConfirm, onCancel,
   const descId = React.useId();
   const dialogRef = React.useRef<HTMLDivElement>(null);
   const previousFocusRef = React.useRef<HTMLElement | null>(null);
+  const wasOpenRef = React.useRef(false);
+  const onCancelRef = React.useRef(onCancel);
   const primaryRef = React.useRef<HTMLButtonElement>(null);
   const cancelRef = React.useRef<HTMLButtonElement>(null);
 
   React.useEffect(() => {
+    onCancelRef.current = onCancel;
+  }, [onCancel]);
+
+  const restoreFocus = React.useCallback(() => {
+    const target = previousFocusRef.current;
+    previousFocusRef.current = null;
+    if (target && target.isConnected !== false && typeof target.focus === "function") {
+      target.focus();
+    }
+  }, []);
+
+  React.useEffect(() => {
     if (!open) {
-      previousFocusRef.current?.focus();
-      previousFocusRef.current = null;
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        restoreFocus();
+      }
       return;
     }
-    if (!previousFocusRef.current && document.activeElement instanceof HTMLElement) {
-      previousFocusRef.current = document.activeElement;
+
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      if (
+        active &&
+        active !== document.body &&
+        typeof (active as HTMLElement).focus === "function" &&
+        !dialogRef.current?.contains(active)
+      ) {
+        previousFocusRef.current = active as HTMLElement;
+      }
     }
+
     const target = state.phase === "ready" ? primaryRef.current : cancelRef.current;
     target?.focus();
-  }, [open, state.phase]);
+  }, [open, state.phase, restoreFocus]);
+
+  React.useEffect(() => {
+    return () => {
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        restoreFocus();
+      }
+    };
+  }, [restoreFocus]);
 
   React.useEffect(() => {
     if (!open) return;
+    const handled = new WeakSet<KeyboardEvent>();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (handled.has(e)) return;
+      handled.add(e);
+      if (e.key === "Escape" || e.key === "Esc") {
         e.preventDefault();
-        onCancel();
+        e.stopPropagation();
+        onCancelRef.current();
         return;
       }
       trapDialogFocus(dialogRef.current, e);
     };
+    document.addEventListener("keydown", onKey);
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onCancel]);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
 
   if (!open) return null;
 
