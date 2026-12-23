@@ -2,6 +2,12 @@ import assert from "node:assert";
 import { createHash } from "node:crypto";
 import { test, describe } from "node:test";
 import {
+  assertContractId,
+  assertPositiveStroops,
+  assertPublicKey,
+  computeArbiterSplit,
+  computeProfileHash,
+  computeSplit,
   EscrowGateClient,
   EscrowContractState,
   EscrowError,
@@ -251,6 +257,98 @@ describe("EscrowGateClient & SDK Helpers", () => {
     assert.strictEqual(toStroops("10.50"), 105_000_000n);
     assert.strictEqual(fromStroops(105_000_000n), "10.5");
     assert.strictEqual(typeof getAnchorExchangeQuote, "function");
+  });
+
+  test("computeArbiterSplit matches resolve_dispute floor division for odd stroops", () => {
+    const cases: Array<[bigint, number, number, bigint, bigint]> = [
+      [1n, 5_000, 5_000, 0n, 1n],
+      [7n, 6_000, 4_000, 4n, 3n],
+      [9n, 3_333, 6_667, 2n, 7n],
+      [10_001n, 1, 9_999, 1n, 10_000n],
+      [10_000_000n, 6_000, 4_000, 6_000_000n, 4_000_000n],
+      [999_999_999n, 1, 9_999, 99_999n, 999_900_000n],
+    ];
+
+    for (const [
+      total,
+      payerBps,
+      beneficiaryBps,
+      expectedPayer,
+      expectedBeneficiary,
+    ] of cases) {
+      const split = computeArbiterSplit(total, payerBps, beneficiaryBps);
+      assert.strictEqual(split.payerAmount, expectedPayer);
+      assert.strictEqual(split.beneficiaryAmount, expectedBeneficiary);
+      assert.strictEqual(split.payerAmount + split.beneficiaryAmount, total);
+      assert.strictEqual(
+        split.payerAmount,
+        (total * BigInt(payerBps)) / 10_000n
+      );
+    }
+  });
+
+  test("computeArbiterSplit handles zero-fee and full-refund splits", () => {
+    assert.deepStrictEqual(computeArbiterSplit(123n, 0, 10_000), {
+      payerAmount: 0n,
+      beneficiaryAmount: 123n,
+    });
+    assert.deepStrictEqual(computeSplit(123n, 10_000, 0), {
+      payerAmount: 123n,
+      beneficiaryAmount: 0n,
+    });
+    assert.deepStrictEqual(computeArbiterSplit(0n, 5_000), {
+      payerAmount: 0n,
+      beneficiaryAmount: 0n,
+    });
+    assert.deepStrictEqual(computeArbiterSplit(7n, 6_000), {
+      payerAmount: 4n,
+      beneficiaryAmount: 3n,
+    });
+  });
+
+  test("computeArbiterSplit rejects invalid totals and basis points", () => {
+    assert.throws(() => computeArbiterSplit(-1n, 5_000, 5_000), ValidationError);
+    assert.throws(
+      () => computeArbiterSplit(1 as unknown as bigint, 5_000, 5_000),
+      ValidationError
+    );
+    assert.throws(
+      () => computeArbiterSplit((1n << 127n) - 1n + 1n, 5_000, 5_000),
+      ValidationError
+    );
+    assert.throws(
+      () => computeArbiterSplit(100n, 5_000.5, 4_999.5),
+      /must be integers/i
+    );
+    assert.throws(
+      () => computeArbiterSplit(100n, -1, 10_001),
+      /between 0 and 10,000/i
+    );
+    assert.throws(
+      () => computeArbiterSplit(100n, 5_000, 4_000),
+      /sum to exactly 10,000/i
+    );
+  });
+
+  test("shared StrKey and stroop guards validate inputs consistently", () => {
+    assert.doesNotThrow(() => assertPublicKey(validPayer));
+    assert.doesNotThrow(() => assertContractId(validContractId));
+    assert.doesNotThrow(() => assertPositiveStroops(1n));
+
+    assert.throws(() => assertPublicKey(validContractId), ValidationError);
+    assert.throws(() => assertPublicKey(` ${validPayer}`), ValidationError);
+    assert.throws(() => assertContractId(validPayer), ValidationError);
+    assert.throws(() => assertContractId("not-a-contract"), ValidationError);
+    assert.throws(() => assertPositiveStroops(0n), ValidationError);
+    assert.throws(() => assertPositiveStroops(-1n), ValidationError);
+    assert.throws(
+      () => assertPositiveStroops(1 as unknown as bigint),
+      ValidationError
+    );
+    assert.throws(
+      () => assertPublicKey(validContractId),
+      (error: unknown) => error instanceof TypeError
+    );
   });
 });
 import "./crypto.test";

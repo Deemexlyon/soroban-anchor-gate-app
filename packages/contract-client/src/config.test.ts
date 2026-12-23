@@ -12,8 +12,11 @@ import {
   createNetworkConfig,
   EscrowGateClient,
   MAINNET,
+  normalizeHorizonUrl,
+  normalizeRpcUrl,
   STANDALONE,
   TESTNET,
+  ValidationError,
   validateClientConfig,
   validateNetworkConfig,
   type NetworkName,
@@ -27,16 +30,19 @@ describe("network configuration", () => {
     assert.equal(TESTNET.network, "testnet");
     assert.equal(TESTNET.networkPassphrase, Networks.TESTNET);
     assert.equal(TESTNET.rpcUrl, "https://soroban-testnet.stellar.org");
+    assert.equal(TESTNET.horizonUrl, "https://horizon-testnet.stellar.org");
     assert.equal(TESTNET.contractId, expectedTestnetContractId);
 
     assert.equal(MAINNET.network, "mainnet");
     assert.equal(MAINNET.networkPassphrase, Networks.PUBLIC);
     assert.equal(MAINNET.rpcUrl, "https://mainnet.sorobanrpc.com");
+    assert.equal(MAINNET.horizonUrl, "https://horizon.stellar.org");
     assert.equal("contractId" in MAINNET, false);
 
     assert.equal(STANDALONE.network, "standalone");
     assert.equal(STANDALONE.networkPassphrase, Networks.STANDALONE);
     assert.equal(STANDALONE.rpcUrl, "http://localhost:8000/soroban/rpc");
+    assert.equal(STANDALONE.horizonUrl, "http://localhost:8000");
     assert.equal(STANDALONE.networkPassphrase, "Standalone Network ; February 2017");
     assert.notEqual(STANDALONE.networkPassphrase, Networks.FUTURENET);
     assert.equal("contractId" in STANDALONE, false);
@@ -125,6 +131,78 @@ describe("network configuration", () => {
         Buffer.from(transaction.hash()).toString("hex"),
         Buffer.from(decodedForWrongNetwork.hash()).toString("hex")
       );
+    }
+  });
+
+  test("normalizes trailing slashes on RPC and Horizon URLs", () => {
+    for (const [input, expected] of [
+      ["https://soroban-testnet.stellar.org/", "https://soroban-testnet.stellar.org"],
+      ["https://soroban-testnet.stellar.org///", "https://soroban-testnet.stellar.org"],
+      ["https://rpc.example.test/soroban/rpc/", "https://rpc.example.test/soroban/rpc"],
+      ["https://rpc.example.test/soroban/rpc///?token=abc", "https://rpc.example.test/soroban/rpc?token=abc"],
+      ["http://localhost:8000/", "http://localhost:8000"],
+      ["http://127.0.0.1:8000/soroban/rpc/", "http://127.0.0.1:8000/soroban/rpc"],
+    ] as const) {
+      assert.equal(normalizeRpcUrl(input), expected);
+    }
+
+    assert.equal(
+      normalizeHorizonUrl("https://horizon-testnet.stellar.org/"),
+      "https://horizon-testnet.stellar.org"
+    );
+    assert.equal(
+      normalizeHorizonUrl("http://localhost:8000///"),
+      "http://localhost:8000"
+    );
+
+    const normalized = createNetworkConfig("testnet", {
+      rpcUrl: "https://rpc.example.test/soroban/rpc///",
+      horizonUrl: "https://horizon.example.test///",
+    });
+    assert.equal(normalized.rpcUrl, "https://rpc.example.test/soroban/rpc");
+    assert.equal(normalized.horizonUrl, "https://horizon.example.test");
+    assert.doesNotThrow(() => validateNetworkConfig(normalized));
+  });
+
+  test("rejects malformed and insecure URLs with ValidationError", () => {
+    for (const rpcUrl of [
+      "",
+      "   ",
+      "not a URL",
+      "http//missing-colon.example",
+      "ftp://rpc.example.test",
+      " https://rpc.example.test",
+      "https://rpc.example.test ",
+      "javascript:alert(1)",
+      "http://rpc.example.test",
+      "http://192.168.1.10:8000",
+    ]) {
+      assert.throws(
+        () => createNetworkConfig("testnet", { rpcUrl }),
+        (error: unknown) => error instanceof ValidationError
+      );
+    }
+
+    assert.throws(
+      () => normalizeRpcUrl("http://rpc.example.test"),
+      /must use HTTPS/i
+    );
+    assert.throws(
+      () => createNetworkConfig("testnet", { horizonUrl: "not a URL" }),
+      /horizon url/i
+    );
+    assert.throws(
+      () => createNetworkConfig("testnet", { horizonUrl: "http://example.test" }),
+      /https/i
+    );
+
+    for (const localUrl of [
+      "http://localhost:8000/soroban/rpc",
+      "http://127.0.0.1:8000/soroban/rpc",
+      "http://[::1]:8000/soroban/rpc",
+      "https://soroban-testnet.stellar.org",
+    ]) {
+      assert.doesNotThrow(() => normalizeRpcUrl(localUrl));
     }
   });
 

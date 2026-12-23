@@ -41,11 +41,11 @@
 
 import {
   Address,
-  StrKey,
   nativeToScVal,
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
+import { isValidStellarAddress } from "./validation";
 
 /** Lifecycle states of an escrow, matching the contract's `EscrowStatus`. */
 export type EscrowStatusName = "Funded" | "Disbursed" | "Refunded" | "Disputed";
@@ -247,13 +247,7 @@ function assertKnownFields(
  * @returns `true` when the StrKey is valid and has no surrounding whitespace.
  */
 function isFormattedAddress(address: unknown): address is string {
-  return (
-    typeof address === "string" &&
-    address.trim() === address &&
-    address !== "" &&
-    (StrKey.isValidEd25519PublicKey(address) ||
-      StrKey.isValidContract(address))
-  );
+  return isValidStellarAddress(address);
 }
 
 /**
