@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { notifyEscrowResolution } from "../lib/notifications";
 
 /**
  * Real-time escrow state synchronisation with the Go relay WebSocket hub
@@ -449,6 +450,12 @@ export function useEscrowSocket(
         createSocket,
         onUpdate: (update) => {
           applyEscrowUpdateToCache(queryClient, update);
+          // Notify on confirmed/disbursed resolutions; never blocks the update.
+          try {
+            notifyEscrowResolution(update.escrow_id, update.status);
+          } catch {
+            // notification errors must not interrupt escrow updates
+          }
           setState((s) => ({ ...s, lastUpdate: update }));
           onUpdateRef.current?.(update);
         },

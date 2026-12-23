@@ -69,6 +69,9 @@ pub struct EscrowStream {
     pub last_withdrawn: u64,
     pub end_time: u64,
     pub terminated: bool,
+    pub withdraw_delegate: Option<Address>,
+    pub paused_at: Option<u64>,
+    pub total_paused_secs: u64,
 }
 
 /// A single leg of a split payout: one off-chain bank-account commitment that
@@ -123,8 +126,25 @@ pub struct SettlementProposal {
     pub payer_bps: u32,
 }
 
+/// N-of-M arbiter quorum configured for an escrow dispute (Issue 43).
 #[contracttype]
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArbiterQuorum {
+    pub arbiters: Vec<Address>,
+    pub threshold: u32,
+}
+
+/// In-flight arbiter votes for an escrow dispute (Issue 43).
+/// All recorded voters agree on the same payer/basis-points split.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArbiterVoteState {
+    pub split_bps: u32,
+    pub voters: Vec<Address>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug)]
 pub enum DataKey {
     Admin,
     Treasury,
@@ -181,6 +201,33 @@ pub enum DataKey {
     EscrowBeneficiaryIndex(Address, u64),
     EscrowPayerIndexCount(Address),
     EscrowBeneficiaryIndexCount(Address),
+    // Emergency circuit-breaker pause (Issue 46)
+    EmergencyPauseState,
+    // Minimum escrow amount floor per token (Issue 266)
+    MinTokenAmount(Address),
+    MinLockDuration,
+    MaxLockDuration,
+    // Arbiter dispute quorum voting (Issue 43)
+    ArbiterQuorum(u64),
+    ArbiterVotes(u64),
+    // Admin-configurable escrow lock duration bounds
+    MinLockDuration,
+    MaxLockDuration,
+}
+
+/// Emergency circuit-breaker state (Issue 46).
+///
+/// `paused` is the stored flag; readers must also compare
+/// `expiration_timestamp` against the ledger timestamp, because the pause
+/// auto-expires (reverts to active) once that time passes even though the
+/// stored record is retained for audit. `initiator` is the admin who most
+/// recently paused the contract, or `None` if it has never been paused.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyPauseState {
+    pub paused: bool,
+    pub initiator: Option<Address>,
+    pub expiration_timestamp: u64,
 }
 
 /// Stored KYC attestation: profile hash + oracle pubkey + attestation timestamp.
@@ -208,4 +255,34 @@ pub struct AnchorStake {
     pub token: Address,
     pub amount: i128,
     pub staked_at: u64,
+}
+
+/// Lifecycle state of a single escrow milestone tranche (Issue 45).
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MilestoneStatus {
+    Pending,
+    Approved,
+    Refunded,
+}
+
+/// One tranche of a milestone-gated escrow (Issue 45).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Milestone {
+    pub amount: i128,
+    pub description_hash: BytesN<32>,
+    pub status: MilestoneStatus,
+}
+
+/// Platform fee configuration with optional timelocked rate update (Issue 44).
+///
+/// `pending_fee_change`, when present, holds two `u64` values:
+/// `[proposed_fee_bps, proposed_at_timestamp]`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeConfig {
+    pub fee_recipient: Address,
+    pub fee_bps: u32,
+    pub pending_fee_change: Option<Vec<u64>>,
 }
