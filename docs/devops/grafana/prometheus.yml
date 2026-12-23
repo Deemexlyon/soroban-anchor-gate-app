@@ -1,0 +1,8 @@
+# Example Prometheus configuration. The relay serves /metrics on PORT (8080).
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: soroban-anchor-relay
+    static_configs:
+      - targets: ["relay:8080"]

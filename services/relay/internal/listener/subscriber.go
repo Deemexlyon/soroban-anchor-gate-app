@@ -294,6 +294,12 @@ func (s *EventSubscriber) SetMetrics(metrics *telemetry.Metrics) {
 	s.metrics = metrics
 }
 
+// setCursor persists the ledger cursor and publishes it as the sync height.
+func (s *EventSubscriber) setCursor(ledger uint32) {
+	_ = s.store.SetCursor(ledger)
+	s.metrics.SetProcessedLedger(s.store.GetCursor())
+}
+
 // processAndEmitEvent parses an EventItem and dispatches it through idempotency store checks to the channel.
 func (s *EventSubscriber) processAndEmitEvent(ctx context.Context, eventItem EventItem, eventChan chan<- EventPayload) error {
 	payload, err := DecodeDisbursedEvent(eventItem, s.contractID)
@@ -407,6 +413,7 @@ func (s *EventSubscriber) PollEvents(ctx context.Context, eventChan chan<- Event
 		nextLedger = lastProcessed
 	}
 
+	s.metrics.SetProcessedLedger(s.store.GetCursor())
 	s.reconnectSM.RecordSuccess()
 	s.logger.Info("Starting Soroban RPC event polling", "contract_id", s.contractID, "start_ledger", nextLedger)
 
@@ -581,6 +588,7 @@ func (s *EventSubscriber) GetLatestLedger(ctx context.Context) (uint32, error) {
 		return 0, fmt.Errorf("received empty latest ledger sequence")
 	}
 
+	s.metrics.SetNetworkLedger(rpcResp.Result.Sequence)
 	return rpcResp.Result.Sequence, nil
 }
 
@@ -639,6 +647,7 @@ func (s *EventSubscriber) fetchEventsFromRPC(ctx context.Context, startLedger ui
 		return nil, 0, fmt.Errorf("RPC error code %d: %s", rpcResp.Error.Code, rpcResp.Error.Message)
 	}
 
+	s.metrics.SetNetworkLedger(rpcResp.Result.LatestLedger)
 	return rpcResp.Result.Events, rpcResp.Result.LatestLedger, nil
 }
 

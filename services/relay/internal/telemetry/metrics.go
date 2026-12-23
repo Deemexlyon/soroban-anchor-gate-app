@@ -125,6 +125,8 @@ func NewMetrics() *Metrics {
 	})
 
 	registry.MustRegister(
+		processedLedger,
+		networkLedger,
 		escrowEvents,
 		rpcErrors,
 		anchorRequests,
@@ -320,6 +322,22 @@ func (m *Metrics) ObserveAnchorPayout(anchor string, duration time.Duration) {
 		return
 	}
 	m.anchorPayout.WithLabelValues(labelOrUnknown(anchor)).Observe(duration.Seconds())
+}
+
+// SetProcessedLedger records the ledger cursor the relay has reached.
+func (m *Metrics) SetProcessedLedger(ledger uint32) {
+	if m == nil {
+		return
+	}
+	m.processedLedger.Set(float64(ledger))
+}
+
+// SetNetworkLedger records the latest ledger reported by the RPC node.
+func (m *Metrics) SetNetworkLedger(ledger uint32) {
+	if m == nil || ledger == 0 {
+		return
+	}
+	m.networkLedger.Set(float64(ledger))
 }
 
 func labelOrUnknown(value string) string {
